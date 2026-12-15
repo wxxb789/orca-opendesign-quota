@@ -7,6 +7,7 @@ import {
   QuotaError,
   STATUS_BAR_ITEM_ID,
   STORAGE_SNAPSHOT_KEY,
+  clampRetryAfterMs,
   formatStatusBarText,
   formatStatusBarTooltip,
   formatUtcTime,
@@ -133,7 +134,20 @@ function statusBarParams(state: QuotaState) {
   }
 }
 
-export function startWorker(orca: OrcaWorkerApi): () => void {
+function configuredApiBaseUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return null
+  if (trimmed.replace(/\/+$/, '').toLowerCase() === DEFAULT_API_BASE_URL.toLowerCase()) return null
+  return trimmed
+}
+
+interface ActiveRefresh {
+  controller: AbortController
+  promise: Promise<QuotaState>
+}
+
+export function startWorker(orca: OrcaWorkerApi, timer: PollTimer = defaultPollTimer): () => void {
   let state: QuotaState = {
     snapshot: null,
     error: null,
@@ -141,28 +155,52 @@ export function startWorker(orca: OrcaWorkerApi): () => void {
     lastAttemptAt: null,
     refreshing: false
   }
-  let inflight: Promise<QuotaState> | null = null
+  let active: ActiveRefresh | null = null
   let disposed = false
   let pollIntervalMs = DEFAULT_POLL_INTERVAL_SECONDS * 1000
+  let settingsRevision = 0
+  let rerunNeeded = false
+  let retryDelayMs: number | null = null
+  let backoffActive = false
   const disposables: Disposable[] = []
   let settingsDisposable: Disposable | null = null
 
   const poller = createPoller(
-    () => pollIntervalMs,
-    () => refresh({ broadcast: true })
+    () => {
+      if (retryDelayMs !== null) {
+        const delay = retryDelayMs
+        retryDelayMs = null
+        return delay
+      }
+      return pollIntervalMs
+    },
+    () => refresh({ broadcast: true }),
+    timer
   )
 
-  async function readSettings(): Promise<{ configPath: string; apiBaseUrl: string; pollIntervalSeconds: number }> {
+  function applyPollDelayForOutcome(error: QuotaErrorInfo | null): void {
+    const retryMs = error?.code === 'rate_limited' ? clampRetryAfterMs(error.retryAfterMs) : null
+    if (retryMs !== null) {
+      retryDelayMs = retryMs
+      backoffActive = true
+      poller.reschedule()
+    } else if (backoffActive) {
+      backoffActive = false
+      retryDelayMs = null
+      poller.reschedule()
+    }
+  }
+
+  async function readSettings(): Promise<{ configPath: string; apiBaseUrlOverride: string | null; pollIntervalSeconds: number }> {
     const [pollValue, configValue, apiValue] = await Promise.all([
       orca.settings.get('pollIntervalSeconds').catch(() => undefined),
       orca.settings.get('configPath').catch(() => undefined),
       orca.settings.get('apiBaseUrl').catch(() => undefined)
     ])
     const configPath = typeof configValue === 'string' && configValue.trim().length > 0 ? configValue.trim() : DEFAULT_CONFIG_PATH
-    const apiBaseUrl = typeof apiValue === 'string' && apiValue.trim().length > 0 ? apiValue.trim() : DEFAULT_API_BASE_URL
     return {
       configPath,
-      apiBaseUrl,
+      apiBaseUrlOverride: configuredApiBaseUrl(apiValue),
       pollIntervalSeconds: normalizePollIntervalSeconds(pollValue)
     }
   }
@@ -179,65 +217,112 @@ export function startWorker(orca: OrcaWorkerApi): () => void {
     return { ...state }
   }
 
-  function refresh(options: { broadcast: boolean }): Promise<QuotaState> {
+  function beginRefresh(broadcast: boolean): Promise<QuotaState> {
     if (disposed) return Promise.resolve(getState())
-    if (inflight) {
-      return inflight.then((current) => {
-        if (options.broadcast && !disposed) orca.panels.post('quota.changed', current)
-        return current
-      })
-    }
+    rerunNeeded = false
+    const revision = settingsRevision
+    const controller = new AbortController()
     const attemptAt = Date.now()
     state = { ...state, refreshing: true, lastAttemptAt: attemptAt }
-    const task = (async (): Promise<QuotaState> => {
-      const settings = await readSettings()
-      const nextPollMs = settings.pollIntervalSeconds * 1000
-      if (nextPollMs !== pollIntervalMs) {
-        pollIntervalMs = nextPollMs
-        poller.reschedule()
-      }
-      const now = Date.now()
+    const run = (async (): Promise<QuotaState> => {
+      let outcomeError: QuotaErrorInfo | null = null
       try {
-        const snapshot = await fetchQuotaSnapshot({
-          configPath: settings.configPath,
-          apiBaseUrl: settings.apiBaseUrl,
-          now: () => now
-        })
-        state = {
-          snapshot,
-          error: null,
-          updatedAt: snapshot.fetchedAt,
-          lastAttemptAt: attemptAt,
-          refreshing: false
+        const settings = await readSettings()
+        if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
+        const nextPollMs = settings.pollIntervalSeconds * 1000
+        if (nextPollMs !== pollIntervalMs) {
+          pollIntervalMs = nextPollMs
+          poller.reschedule()
         }
+        const now = Date.now()
         try {
-          await orca.storage.set(STORAGE_SNAPSHOT_KEY, snapshot as unknown as JsonValue)
+          const snapshot = await fetchQuotaSnapshot({
+            configPath: settings.configPath,
+            ...(settings.apiBaseUrlOverride !== null ? { apiBaseUrl: settings.apiBaseUrlOverride } : {}),
+            signal: controller.signal,
+            now: () => now
+          })
+          if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
+          state = {
+            snapshot,
+            error: null,
+            updatedAt: snapshot.fetchedAt,
+            lastAttemptAt: attemptAt,
+            refreshing: false
+          }
+          try {
+            await orca.storage.set(STORAGE_SNAPSHOT_KEY, snapshot as unknown as JsonValue)
+          } catch (error) {
+            orca.log(`OpenDesign quota cache write failed (${errorCode(error)}).`)
+          }
+          if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
         } catch (error) {
-          orca.log(`OpenDesign quota cache write failed (${errorCode(error)}).`)
+          if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
+          outcomeError = toErrorInfo(error)
+          state = { ...state, error: outcomeError, lastAttemptAt: attemptAt, refreshing: false }
+          orca.log(`OpenDesign quota refresh failed: ${outcomeError.code}: ${outcomeError.message}`)
+          if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
         }
-      } catch (error) {
-        const info = toErrorInfo(error)
-        state = { ...state, error: info, lastAttemptAt: attemptAt, refreshing: false }
-        orca.log(`OpenDesign quota refresh failed: ${info.code}: ${info.message}`)
-      }
-      if (!disposed) {
+        applyPollDelayForOutcome(outcomeError)
         await updateStatusBar()
-        if (options.broadcast) orca.panels.post('quota.changed', getState())
+        if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
+        if (broadcast) orca.panels.post('quota.changed', getState())
+      } catch (error) {
+        if (revision === settingsRevision && !controller.signal.aborted && !disposed) {
+          outcomeError = toErrorInfo(error)
+          state = { ...state, error: outcomeError, lastAttemptAt: attemptAt, refreshing: false }
+          orca.log(`OpenDesign quota refresh failed: ${outcomeError.code}: ${outcomeError.message}`)
+          applyPollDelayForOutcome(outcomeError)
+          await updateStatusBar()
+          if (broadcast && !disposed && revision === settingsRevision) orca.panels.post('quota.changed', getState())
+        }
       }
       return getState()
     })()
-    inflight = task.finally(() => {
-      inflight = null
+    const promise = run.finally(() => {
+      if (active?.controller === controller) {
+        active = null
+        if (!disposed && rerunNeeded) {
+          rerunNeeded = false
+          void beginRefresh(true)
+        }
+      }
     })
-    return inflight
+    active = { controller, promise }
+    return promise
+  }
+
+  function refresh(options: { broadcast: boolean }): Promise<QuotaState> {
+    if (disposed) return Promise.resolve(getState())
+    if (active) {
+      if (!rerunNeeded) {
+        return active.promise.then((current) => {
+          if (options.broadcast && !disposed) orca.panels.post('quota.changed', current)
+          return current
+        })
+      }
+      return active.promise.then(() => refresh(options))
+    }
+    return beginRefresh(options.broadcast)
+  }
+
+  function invalidateSettings(): void {
+    settingsRevision += 1
+    rerunNeeded = true
+    if (active) {
+      active.controller.abort()
+    } else if (!disposed) {
+      void beginRefresh(true)
+    }
   }
 
   async function bootstrap(): Promise<void> {
+    const revision = settingsRevision
     try {
       const settings = await readSettings()
       pollIntervalMs = settings.pollIntervalSeconds * 1000
       const cached = await orca.storage.get(STORAGE_SNAPSHOT_KEY).catch(() => null)
-      if (!disposed && isQuotaSnapshot(cached)) {
+      if (!disposed && revision === settingsRevision && isQuotaSnapshot(cached)) {
         state = { ...state, snapshot: cached, updatedAt: cached.fetchedAt }
         await updateStatusBar()
       }
@@ -246,7 +331,7 @@ export function startWorker(orca: OrcaWorkerApi): () => void {
     }
     if (disposed) return
     poller.schedule()
-    void refresh({ broadcast: false })
+    void refresh({ broadcast: true })
   }
 
   const ready = bootstrap()
@@ -291,12 +376,13 @@ export function startWorker(orca: OrcaWorkerApi): () => void {
         })
         .catch(() => {})
     } else if (key === 'configPath' || key === 'apiBaseUrl') {
-      void refresh({ broadcast: true })
+      invalidateSettings()
     }
   })
 
   return () => {
     disposed = true
+    active?.controller.abort()
     poller.cancel()
     settingsDisposable?.dispose()
     settingsDisposable = null

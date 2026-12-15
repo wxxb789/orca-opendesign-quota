@@ -7,6 +7,9 @@ Orca plugin that shows OpenDesign subscription quota and wallet balance in a lef
 - Worker (`src/worker.ts`) polls the OpenDesign API on startup and every `pollIntervalSeconds` (default 60s).
 - Reads `controlKey` and optional `workspaceId` from `~/.amr/config.json` (or the `configPath` setting) at runtime. When the config has no workspace id, it resolves the default workspace from `GET /api/v1/workspaces`.
 - Fetches `GET /api/v1/workspaces/<workspaceId>/billing/preflight` and `GET /api/v1/workspaces/<workspaceId>/wallet/balance` with `Authorization: Bearer <controlKey>`.
+- API base URLs must use `https://` except loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) for local testing; URLs with embedded credentials, query strings or fragments are rejected before any request. When `apiBaseUrl` is unset, empty or the default, the config file's `apiUrl` is used.
+- If `/wallet/balance` fails (network/404/5xx) after preflight succeeds, the snapshot keeps the 5h/7d windows and preflight `balanceUsd`; 401/403 are still reported as errors. 429 `Retry-After` schedules the next poll with a clamped backoff.
+- Changing `configPath` or `apiBaseUrl` while a refresh is in flight aborts the stale request and immediately reruns with the new settings.
 - Pure parsing, formatting and config structure mapping live in `src/quota.ts` and are re-exported by the I/O client `src/opendesign.ts`, so panels and unit tests use them without Node builtins.
 - Status bar text summarizes 5-hour and 7-day remaining percentages; tone is `neutral`, `warning` below 20% remaining, or `danger` below 5% remaining. Errors show `danger`.
 - Caches only the non-secret last snapshot in plugin storage under `lastSnapshot`. The `controlKey` is never stored, logged, shown in tooltips or sent to the panel.

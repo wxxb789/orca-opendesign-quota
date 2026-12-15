@@ -33,6 +33,7 @@ export interface FetchQuotaSnapshotOptions {
   fetchImpl?: FetchLike
   now?: () => number
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000
@@ -56,11 +57,30 @@ export function normalizeApiBaseUrl(input: string | null | undefined, fallback?:
   let value = (input ?? '').trim()
   if (!value) value = (fallback ?? '').trim()
   if (!value) value = DEFAULT_API_BASE_URL
-  value = value.replace(/\/+$/, '')
-  if (!/^https?:\/\//i.test(value)) {
-    throw new QuotaError('invalid_config', 'OpenDesign API base URL must start with http:// or https://.')
+  if (value.includes('?') || value.includes('#')) {
+    throw new QuotaError('invalid_config', 'OpenDesign API base URL must not include a query string or fragment.')
   }
-  return value
+  let parsed: URL
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new QuotaError('invalid_config', 'OpenDesign API base URL must be a valid http:// or https:// URL.')
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new QuotaError('invalid_config', 'OpenDesign API base URL must not include embedded credentials.')
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new QuotaError('invalid_config', 'OpenDesign API base URL must not include a query string or fragment.')
+  }
+  const hostname = parsed.hostname.toLowerCase()
+  const loopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1'
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+    throw new QuotaError(
+      'invalid_config',
+      'OpenDesign API base URL must use https:// (http:// is only allowed for localhost, 127.0.0.1 or [::1]).'
+    )
+  }
+  return parsed.href.replace(/\/+$/, '')
 }
 
 async function readConfigFile(resolvedPath: string): Promise<unknown> {
@@ -85,10 +105,19 @@ async function requestJson(
   url: string,
   controlKey: string,
   fetchImpl: FetchLike,
-  timeoutMs: number
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<unknown> {
+  const cancelled = (): QuotaError => new QuotaError('cancelled', 'OpenDesign quota request was cancelled.')
+  if (externalSignal?.aborted) throw cancelled()
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const onAbort = (): void => controller.abort()
+  externalSignal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   try {
     let response: FetchResponseLike
     try {
@@ -101,12 +130,14 @@ async function requestJson(
         signal: controller.signal
       })
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
+      if (externalSignal?.aborted) throw cancelled()
+      if (timedOut || (error instanceof Error && error.name === 'AbortError')) {
         throw new QuotaError('network_timeout', 'Timed out contacting the OpenDesign API.')
       }
       const name = error instanceof Error && error.name ? error.name : 'Error'
       throw new QuotaError('network_error', `Could not reach the OpenDesign API (${name}).`)
     }
+    if (externalSignal?.aborted) throw cancelled()
 
     if (!response.ok) {
       const status = response.status
@@ -132,10 +163,12 @@ async function requestJson(
     try {
       return await response.json()
     } catch {
+      if (externalSignal?.aborted) throw cancelled()
       throw new QuotaError('invalid_response', 'OpenDesign API returned invalid JSON.')
     }
   } finally {
     clearTimeout(timer)
+    externalSignal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -152,15 +185,31 @@ export async function fetchQuotaSnapshot(options: FetchQuotaSnapshotOptions = {}
     const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS
     let workspaceId = parsed.workspaceId
     if (!workspaceId) {
-      const workspacesPayload = await requestJson(`${baseUrl}/api/v1/workspaces`, controlKey, fetchImpl, timeoutMs)
+      const workspacesPayload = await requestJson(`${baseUrl}/api/v1/workspaces`, controlKey, fetchImpl, timeoutMs, options.signal)
       workspaceId = pickWorkspaceId(workspacesPayload)
       if (!workspaceId) throw new QuotaError('missing_workspace', 'No OpenDesign workspace found for this controlKey.')
     }
     const encodedWorkspaceId = encodeURIComponent(workspaceId)
-    const [preflight, wallet] = await Promise.all([
-      requestJson(`${baseUrl}/api/v1/workspaces/${encodedWorkspaceId}/billing/preflight`, controlKey, fetchImpl, timeoutMs),
-      requestJson(`${baseUrl}/api/v1/workspaces/${encodedWorkspaceId}/wallet/balance`, controlKey, fetchImpl, timeoutMs)
-    ])
+    const preflightPromise = requestJson(
+      `${baseUrl}/api/v1/workspaces/${encodedWorkspaceId}/billing/preflight`,
+      controlKey,
+      fetchImpl,
+      timeoutMs,
+      options.signal
+    )
+    const walletPromise = requestJson(
+      `${baseUrl}/api/v1/workspaces/${encodedWorkspaceId}/wallet/balance`,
+      controlKey,
+      fetchImpl,
+      timeoutMs,
+      options.signal
+    ).catch((error: unknown) => {
+      if (error instanceof QuotaError && (error.code === 'unauthorized' || error.code === 'forbidden' || error.code === 'cancelled')) {
+        throw error
+      }
+      return null
+    })
+    const [preflight, wallet] = await Promise.all([preflightPromise, walletPromise])
     const now = options.now ? options.now() : Date.now()
     return buildSnapshot(preflight, wallet, { workspaceId, now })
   } catch (error) {

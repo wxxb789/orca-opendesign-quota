@@ -3,6 +3,8 @@ export const DEFAULT_CONFIG_PATH = '~/.amr/config.json'
 export const DEFAULT_POLL_INTERVAL_SECONDS = 60
 export const MIN_POLL_INTERVAL_SECONDS = 5
 export const MAX_POLL_INTERVAL_SECONDS = 3600
+export const MIN_RETRY_AFTER_MS = 1000
+export const MAX_RETRY_AFTER_MS = MAX_POLL_INTERVAL_SECONDS * 1000
 export const STATUS_BAR_ITEM_ID = 'quota'
 export const STORAGE_SNAPSHOT_KEY = 'lastSnapshot'
 export const WARNING_THRESHOLD_PERCENT = 20
@@ -466,11 +468,56 @@ export function buildSnapshot(
 
 export function isQuotaSnapshot(value: unknown): value is QuotaSnapshot {
   if (!isRecord(value)) return false
+  if (typeof value.workspaceId !== 'string' || value.workspaceId.length === 0) return false
+  if (!isFiniteNumber(value.fetchedAt)) return false
+  if (!isTimestampOrNull(value.generatedAt)) return false
   const tone = value.tone
-  if (typeof value.workspaceId !== 'string' || typeof value.fetchedAt !== 'number') return false
   if (tone !== 'default' && tone !== 'warning' && tone !== 'error') return false
-  if (!isRecord(value.wallet) || typeof value.wallet.balanceUsd !== 'number') return false
-  if (value.minRemainingPercent !== null && typeof value.minRemainingPercent !== 'number') return false
+  if (!isNullableString(value.planTier) || !isNullableString(value.funding)) return false
+  if (value.planEligible !== null && typeof value.planEligible !== 'boolean') return false
+  if (value.modelCovered !== null && typeof value.modelCovered !== 'boolean') return false
+  if (value.fiveHour !== null && !isQuotaWindow(value.fiveHour, 'fiveHour')) return false
+  if (value.sevenDay !== null && !isQuotaWindow(value.sevenDay, 'sevenDay')) return false
+  if (!isWalletInfo(value.wallet)) return false
+  if (value.minRemainingPercent !== null && !isPercent(value.minRemainingPercent)) return false
+  return true
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isPercent(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0 && value <= 100
+}
+
+function isTimestampOrNull(value: unknown): value is number | null {
+  return value === null || (isFiniteNumber(value) && value > 0)
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isQuotaWindow(value: unknown, expectedKey: WindowKey): value is QuotaWindow {
+  if (!isRecord(value)) return false
+  if (value.key !== expectedKey) return false
+  if (!isFiniteNumber(value.durationSeconds) || value.durationSeconds < 0) return false
+  if (!isFiniteNumber(value.usedCredits) || value.usedCredits < 0) return false
+  if (!isFiniteNumber(value.limitCredits) || value.limitCredits < 0) return false
+  if (!isFiniteNumber(value.remainingCredits) || value.remainingCredits < 0) return false
+  if (!isPercent(value.remainingPercent)) return false
+  if (!isPercent(value.usedPercent)) return false
+  if (!isTimestampOrNull(value.resetsAt)) return false
+  if (!isTimestampOrNull(value.windowStart)) return false
+  return true
+}
+
+function isWalletInfo(value: unknown): value is WalletInfo {
+  if (!isRecord(value)) return false
+  if (!isFiniteNumber(value.balanceUsd)) return false
+  if (!isTimestampOrNull(value.expiresAt)) return false
+  if (!isTimestampOrNull(value.updatedAt)) return false
   return true
 }
 
@@ -535,4 +582,9 @@ export function normalizePollIntervalSeconds(value: unknown): number {
   const numeric = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN
   if (!Number.isFinite(numeric) || numeric <= 0) return DEFAULT_POLL_INTERVAL_SECONDS
   return Math.min(MAX_POLL_INTERVAL_SECONDS, Math.max(MIN_POLL_INTERVAL_SECONDS, Math.round(numeric)))
+}
+
+export function clampRetryAfterMs(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(value)))
 }

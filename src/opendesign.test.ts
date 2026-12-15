@@ -7,6 +7,7 @@ import * as client from './opendesign'
 import {
   QuotaError,
   buildSnapshot,
+  clampRetryAfterMs,
   computeMinRemainingPercent,
   computeTone,
   expandHomePath,
@@ -17,6 +18,7 @@ import {
   formatUsd,
   formatUtcTime,
   formatWindowSummary,
+  isQuotaSnapshot,
   normalizePollIntervalSeconds,
   parseOpenDesignConfig,
   parsePreflight,
@@ -324,6 +326,169 @@ test('normalizes poll intervals', () => {
   assert.equal(normalizePollIntervalSeconds('30'), 30)
   assert.equal(normalizePollIntervalSeconds(12.6), 13)
   assert.equal(normalizePollIntervalSeconds(-1), 60)
+})
+
+test('clamps retryAfterMs to sane poll bounds', () => {
+  assert.equal(clampRetryAfterMs(undefined), null)
+  assert.equal(clampRetryAfterMs(null), null)
+  assert.equal(clampRetryAfterMs(Number.NaN), null)
+  assert.equal(clampRetryAfterMs(0), 1000)
+  assert.equal(clampRetryAfterMs(500), 1000)
+  assert.equal(clampRetryAfterMs(7000), 7000)
+  assert.equal(clampRetryAfterMs(12_345_678), 3_600_000)
+})
+
+test('validates cached snapshots including nested windows and wallet', () => {
+  const valid = buildSnapshot(PREFLIGHT_FIXTURE, WALLET_FIXTURE, { workspaceId: 'ws-valid', now: 1000 })
+  assert.equal(isQuotaSnapshot(valid), true)
+  assert.equal(isQuotaSnapshot(null), false)
+  assert.equal(isQuotaSnapshot({ ...valid, fiveHour: null, sevenDay: null }), true)
+  assert.equal(isQuotaSnapshot({ ...valid, fiveHour: { ...valid.fiveHour!, remainingPercent: 120 } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, fiveHour: { ...valid.fiveHour!, remainingPercent: Number.NaN } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, fiveHour: { ...valid.fiveHour!, limitCredits: '50000' } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, sevenDay: { ...valid.sevenDay!, usedPercent: -1 } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, sevenDay: { ...valid.sevenDay!, resetsAt: '2026-12-21T13:27:27.000Z' } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, sevenDay: { ...valid.sevenDay!, key: 'fiveHour' } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, sevenDay: { ...valid.sevenDay!, windowStart: undefined } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, wallet: null }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, wallet: { ...valid.wallet, expiresAt: 'later' } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, wallet: { ...valid.wallet, expiresAt: Number.POSITIVE_INFINITY } }), false)
+  assert.equal(isQuotaSnapshot({ ...valid, wallet: { ...valid.wallet, expiresAt: null } }), true)
+  assert.equal(isQuotaSnapshot({ ...valid, wallet: { ...valid.wallet, balanceUsd: '1.00' } }), false)
+})
+
+test('normalizes API base URLs and rejects insecure, credentialed, query and fragment URLs', () => {
+  assert.equal(client.normalizeApiBaseUrl(undefined), 'https://amr-api.open-design.ai')
+  assert.equal(client.normalizeApiBaseUrl('https://amr-api.open-design.ai/'), 'https://amr-api.open-design.ai')
+  assert.equal(client.normalizeApiBaseUrl('https://staging.example/base/'), 'https://staging.example/base')
+  assert.equal(client.normalizeApiBaseUrl('http://127.0.0.1:8080/'), 'http://127.0.0.1:8080')
+  assert.equal(client.normalizeApiBaseUrl('http://localhost:3000'), 'http://localhost:3000')
+  assert.equal(client.normalizeApiBaseUrl('http://[::1]:3000/'), 'http://[::1]:3000')
+
+  const rejected = [
+    'http://example.com',
+    'http://127.0.0.1.evil.example',
+    'http://localhost.evil.example',
+    'https://user:pass@example.com',
+    'https://user@example.com',
+    'http://user:pass@127.0.0.1:8080',
+    'https://example.com?token=1',
+    'https://example.com/?',
+    'https://example.com#fragment',
+    'ftp://example.com',
+    'not-a-url'
+  ]
+  for (const rejectedUrl of rejected) {
+    assert.throws(() => client.normalizeApiBaseUrl(rejectedUrl), (error: unknown) => {
+      assert.ok(error instanceof QuotaError)
+      assert.equal(error.code, 'invalid_config')
+      return true
+    })
+  }
+})
+
+test('rejects unsafe API base URLs before any fetch carrying the bearer key', async () => {
+  const config = await makeTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-safe' } } })
+  let fetchCalls = 0
+  const fetchImpl: FetchLike = async () => {
+    fetchCalls += 1
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  try {
+    for (const rejectedUrl of [
+      'http://example.com',
+      'https://user:pass@api.example',
+      'https://api.example?x=1',
+      'https://api.example#fragment'
+    ]) {
+      await assert.rejects(
+        () => client.fetchQuotaSnapshot({ configPath: config.path, apiBaseUrl: rejectedUrl, fetchImpl }),
+        (error: unknown) => {
+          assert.ok(error instanceof QuotaError)
+          assert.equal(error.code, 'invalid_config')
+          assert.ok(!error.message.includes(SECRET))
+          return true
+        }
+      )
+    }
+    assert.equal(fetchCalls, 0)
+  } finally {
+    await cleanupDir(config.dir)
+  }
+})
+
+test('degrades gracefully when wallet balance fails but preflight succeeds', async () => {
+  const config = await makeTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-wallet' } } })
+  try {
+    const makeFetch = (mode: 'status' | 'network', status = 500): FetchLike =>
+      async (url) => {
+        if (url.endsWith('/billing/preflight')) {
+          return { ok: true, status: 200, json: async () => PREFLIGHT_FIXTURE }
+        }
+        if (url.endsWith('/wallet/balance')) {
+          if (mode === 'network') throw new Error('wallet socket failed')
+          return { ok: false, status, json: async () => ({}) }
+        }
+        return { ok: false, status: 404, json: async () => ({}) }
+      }
+    const cases: { mode: 'status' | 'network'; status: number }[] = [
+      { mode: 'status', status: 500 },
+      { mode: 'status', status: 404 },
+      { mode: 'network', status: 0 }
+    ]
+    for (const testCase of cases) {
+      const snapshot = await client.fetchQuotaSnapshot({
+        configPath: config.path,
+        apiBaseUrl: 'https://api.example',
+        fetchImpl: makeFetch(testCase.mode, testCase.status),
+        now: () => 11
+      })
+      assert.equal(snapshot.workspaceId, 'ws-wallet')
+      assert.equal(snapshot.fiveHour?.remainingPercent, 100)
+      assert.equal(snapshot.sevenDay?.remainingPercent, 100)
+      assert.equal(snapshot.wallet.balanceUsd, 1)
+      assert.equal(snapshot.wallet.expiresAt, null)
+      assert.equal(snapshot.wallet.updatedAt, null)
+      assert.equal(snapshot.tone, 'default')
+    }
+  } finally {
+    await cleanupDir(config.dir)
+  }
+})
+
+test('still fails on wallet 401 and 403 auth errors', async () => {
+  const config = await makeTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-wallet-auth' } } })
+  try {
+    const cases: { status: number; code: string }[] = [
+      { status: 401, code: 'unauthorized' },
+      { status: 403, code: 'forbidden' }
+    ]
+    for (const testCase of cases) {
+      const fetchImpl: FetchLike = async (url) => {
+        if (url.endsWith('/billing/preflight')) {
+          return { ok: true, status: 200, json: async () => PREFLIGHT_FIXTURE }
+        }
+        return { ok: false, status: testCase.status, json: async () => ({}) }
+      }
+      await assert.rejects(
+        () =>
+          client.fetchQuotaSnapshot({
+            configPath: config.path,
+            apiBaseUrl: 'https://api.example',
+            fetchImpl
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof QuotaError)
+          assert.equal(error.code, testCase.code)
+          assert.equal(error.status, testCase.status)
+          assert.ok(!error.message.includes(SECRET))
+          return true
+        }
+      )
+    }
+  } finally {
+    await cleanupDir(config.dir)
+  }
 })
 
 test('fetches workspace, preflight and wallet from a loopback API with bearer auth', async () => {

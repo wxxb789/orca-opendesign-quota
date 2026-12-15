@@ -1,11 +1,12 @@
 import { assert, mockHost, mountWorker, test, type MockHost } from 'orca/testing'
 import type { JsonValue } from 'orca'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { createServer, type ServerResponse } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as main from './worker'
-import { QuotaError, STORAGE_SNAPSHOT_KEY, type QuotaSnapshot } from './quota'
+import { QuotaError, STORAGE_SNAPSHOT_KEY, type QuotaSnapshot, type QuotaState } from './quota'
 
 const SECRET = 'od_test_worker_key_9c4e1a'
 
@@ -86,6 +87,23 @@ const CACHED_SNAPSHOT: QuotaSnapshot = {
 
 const CACHED_SNAPSHOT_JSON = CACHED_SNAPSHOT as unknown as JsonValue
 
+const CORRUPTED_CACHED_SNAPSHOT = {
+  ...CACHED_SNAPSHOT,
+  fiveHour: { ...CACHED_SNAPSHOT.fiveHour!, limitCredits: 'broken' }
+} as unknown as JsonValue
+
+const STALE_PREFLIGHT = {
+  ...HEALTHY_PREFLIGHT,
+  workspaceId: 'ws-a',
+  codingPlan: {
+    ...HEALTHY_PREFLIGHT.codingPlan,
+    windows: [
+      { ...HEALTHY_PREFLIGHT.codingPlan.windows[0], usedCredits: '45000', remainingCredits: '5000' },
+      { ...HEALTHY_PREFLIGHT.codingPlan.windows[1], usedCredits: '80000', remainingCredits: '70000' }
+    ]
+  }
+}
+
 function fieldOf(value: unknown, key: string): unknown {
   if (typeof value === 'object' && value !== null && Object.prototype.hasOwnProperty.call(value, key)) {
     return Object.getOwnPropertyDescriptor(value, key)?.value
@@ -129,6 +147,158 @@ async function withTempConfig(contents: unknown): Promise<{ dir: string; path: s
   const path = join(dir, 'config.json')
   await writeFile(path, JSON.stringify(contents))
   return { dir, path }
+}
+
+function healthyHandler(url: string, response: ServerResponse): void {
+  if (url.endsWith('/billing/preflight')) {
+    response.end(JSON.stringify(HEALTHY_PREFLIGHT))
+    return
+  }
+  if (url.endsWith('/wallet/balance')) {
+    response.end(JSON.stringify(HEALTHY_WALLET))
+    return
+  }
+  response.statusCode = 404
+  response.end(JSON.stringify({ error: 'not found' }))
+}
+
+async function waitFor<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  const timeout = Promise.withResolvers<'timeout'>()
+  const handle = setTimeout(() => timeout.resolve('timeout'), ms)
+  try {
+    const result = await Promise.race([
+      promise.then((value) => ({ timedOut: false as const, value })),
+      timeout.promise.then(() => ({ timedOut: true as const }))
+    ])
+    if (result.timedOut) throw new Error(message)
+    return result.value
+  } finally {
+    clearTimeout(handle)
+  }
+}
+
+interface FakeWorkerPost {
+  event: string
+  payload?: unknown
+}
+
+interface FakePanelContext {
+  panel: { id: string; surface: 'panel'; contributionId: string }
+  signal: AbortSignal
+}
+
+type FakePanelHandler = (input: unknown, context: FakePanelContext) => unknown
+
+interface FakeWorkerHandle {
+  orca: OrcaWorkerApi
+  settings: Record<string, JsonValue>
+  posts: FakeWorkerPost[]
+  statusUpdates: unknown[]
+  logs: string[]
+  emitSettingChange(key: string): void
+  onPost(listener: (post: FakeWorkerPost) => void): () => void
+  request(name: 'quota.get' | 'quota.refresh'): Promise<QuotaState>
+}
+
+function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorkerHandle {
+  const settings: Record<string, JsonValue> = { pollIntervalSeconds: 3600, ...initialSettings }
+  const storage: Record<string, JsonValue> = {}
+  const settingListeners: ((change: { key: string }) => void)[] = []
+  const panelHandlers = new Map<string, FakePanelHandler>()
+  const postListeners: ((post: FakeWorkerPost) => void)[] = []
+  const posts: FakeWorkerPost[] = []
+  const statusUpdates: unknown[] = []
+  const logs: string[] = []
+  const orca = {
+    api: { major: 1, minor: 10 },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    hooks: { on: () => ({ dispose() {} }) },
+    host: {
+      call: async (method: string, params: unknown) => {
+        if (method === 'statusBar.update') statusUpdates.push(params)
+        return { ok: true }
+      },
+      has: () => true
+    },
+    panels: {
+      handle(name: string, handler: FakePanelHandler) {
+        panelHandlers.set(name, handler)
+        return {
+          dispose() {
+            panelHandlers.delete(name)
+          }
+        }
+      },
+      post(event: string, payload?: unknown) {
+        const post = { event, payload }
+        posts.push(post)
+        for (const listener of [...postListeners]) listener(post)
+      }
+    },
+    storage: {
+      get: async (key: string) => storage[key] ?? null,
+      set: async (key: string, value: JsonValue) => {
+        storage[key] = value
+      },
+      delete: async (key: string) => {
+        delete storage[key]
+      },
+      keys: async () => Object.keys(storage),
+      onDidChange: () => ({ dispose() {} })
+    },
+    settings: {
+      get: async (key?: string) => (key === undefined ? { ...settings } : settings[key]),
+      set: async (key: string, value: JsonValue) => {
+        settings[key] = value
+      },
+      onDidChange(listener: (change: { key: string }) => void) {
+        settingListeners.push(listener)
+        return {
+          dispose() {
+            const index = settingListeners.indexOf(listener)
+            if (index >= 0) settingListeners.splice(index, 1)
+          }
+        }
+      }
+    },
+    secrets: {
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {}
+    },
+    grantedCapabilities: ['settings:own', 'storage:own'],
+    log(message: string) {
+      logs.push(message)
+    }
+  } as unknown as OrcaWorkerApi
+  return {
+    orca,
+    settings,
+    posts,
+    statusUpdates,
+    logs,
+    emitSettingChange(key: string) {
+      for (const listener of [...settingListeners]) listener({ key })
+    },
+    onPost(listener: (post: FakeWorkerPost) => void) {
+      postListeners.push(listener)
+      return () => {
+        const index = postListeners.indexOf(listener)
+        if (index >= 0) postListeners.splice(index, 1)
+      }
+    },
+    async request(name: 'quota.get' | 'quota.refresh') {
+      const handler = panelHandlers.get(name)
+      if (!handler) throw new QuotaError('unknown_method', `No panel handler: ${name}`)
+      const result = await handler(undefined, {
+        panel: { id: 'test-panel', surface: 'panel', contributionId: 'opendesign-quota' },
+        signal: new AbortController().signal
+      })
+      const state: QuotaState = result as QuotaState
+      return state
+    }
+  }
 }
 
 test('refreshes from loopback API, updates status bar, caches non-secret snapshot and supports commands', async () => {
@@ -264,6 +434,225 @@ test('reports missing config without making network calls', async () => {
     await worker.deactivate()
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('prefers config apiUrl when apiBaseUrl setting is unset, empty or default, and honors explicit overrides', async () => {
+  const serverA = await startServer(healthyHandler)
+  const serverB = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-config-url', apiUrl: serverA.url } }
+  })
+  try {
+    const preflightCount = () => serverA.requests.filter((entry) => entry.url.endsWith('/billing/preflight')).length
+    const settingValues: (string | undefined)[] = [undefined, '', 'https://amr-api.open-design.ai']
+    for (const settingValue of settingValues) {
+      const before = preflightCount()
+      const settings: Record<string, JsonValue> = { configPath: config.path, pollIntervalSeconds: 3600 }
+      if (settingValue !== undefined) settings.apiBaseUrl = settingValue
+      const fake = createFakeWorker(settings)
+      const broadcast = Promise.withResolvers<unknown>()
+      fake.onPost((post) => {
+        if (post.event === 'quota.changed') broadcast.resolve(post.payload)
+      })
+      const stop = main.startWorker(fake.orca)
+      try {
+        const payload = await waitFor(broadcast.promise, 2000, 'initial refresh did not broadcast')
+        assert.equal(fieldOf(payload, 'error'), null)
+        assert.equal(fieldOf(fieldOf(payload, 'snapshot'), 'workspaceId'), 'ws-config-url')
+        assert.ok(preflightCount() > before)
+      } finally {
+        stop()
+      }
+    }
+    assert.equal(serverB.requests.length, 0)
+
+    const beforeOverride = serverA.requests.length
+    const fake = createFakeWorker({ configPath: config.path, apiBaseUrl: serverB.url, pollIntervalSeconds: 3600 })
+    const broadcast = Promise.withResolvers<unknown>()
+    fake.onPost((post) => {
+      if (post.event === 'quota.changed') broadcast.resolve(post.payload)
+    })
+    const stop = main.startWorker(fake.orca)
+    try {
+      const payload = await waitFor(broadcast.promise, 2000, 'override refresh did not broadcast')
+      assert.equal(fieldOf(payload, 'error'), null)
+      assert.equal(fieldOf(fieldOf(payload, 'snapshot'), 'workspaceId'), 'ws-config-url')
+      assert.ok(serverB.requests.some((entry) => entry.url.endsWith('/billing/preflight')))
+      assert.equal(serverA.requests.length, beforeOverride)
+    } finally {
+      stop()
+    }
+  } finally {
+    await serverA.close()
+    await serverB.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('broadcasts the initial snapshot after bootstrap without any panel request', async () => {
+  const server = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-initial', apiUrl: server.url } }
+  })
+  const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 3600 })
+  const broadcast = Promise.withResolvers<unknown>()
+  fake.onPost((post) => {
+    if (post.event === 'quota.changed') broadcast.resolve(post.payload)
+  })
+  const stop = main.startWorker(fake.orca)
+  try {
+    const payload = await waitFor(broadcast.promise, 2000, 'initial quota.changed broadcast missing')
+    assert.equal(fieldOf(payload, 'error'), null)
+    assert.equal(fieldOf(fieldOf(payload, 'snapshot'), 'workspaceId'), 'ws-initial')
+    assert.equal(fieldOf(fieldOf(payload, 'snapshot'), 'tone'), 'default')
+  } finally {
+    stop()
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('ignores corrupted cached snapshot entries in storage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-opendesign-quota-corrupt-'))
+  const missingPath = join(dir, 'missing.json')
+  try {
+    const host = mockHost({
+      storage: { [STORAGE_SNAPSHOT_KEY]: CORRUPTED_CACHED_SNAPSHOT },
+      settings: { configPath: missingPath, apiBaseUrl: 'http://127.0.0.1:1', pollIntervalSeconds: 3600 }
+    })
+    const worker = await mountWorker(main, { host })
+    const state = await worker.request('quota.refresh')
+    assert.equal(state.snapshot, null)
+    assert.equal(state.error?.code, 'missing_config')
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('honors clamped 429 Retry-After when scheduling the next poll', async () => {
+  let preflightCount = 0
+  const secondPreflight = Promise.withResolvers<void>()
+  const server = await startServer((url, response) => {
+    if (url.endsWith('/billing/preflight')) {
+      preflightCount += 1
+      if (preflightCount === 2) secondPreflight.resolve()
+    }
+    response.statusCode = 429
+    response.setHeader('retry-after', '0.5')
+    response.end(JSON.stringify({ error: 'rate limited' }))
+  })
+  const config = await withTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-429' } } })
+  const scheduled: { callback: () => void; ms: number; cleared: boolean }[] = []
+  const retryScheduled = Promise.withResolvers<number>()
+  const timer = {
+    set(callback: () => void, ms: number) {
+      const entry = { callback, ms, cleared: false }
+      scheduled.push(entry)
+      if (ms === 1000) retryScheduled.resolve(ms)
+      return entry
+    },
+    clear(handle: unknown) {
+      for (const entry of scheduled) {
+        if (entry === handle) entry.cleared = true
+      }
+    }
+  }
+  const fake = createFakeWorker({ configPath: config.path, apiBaseUrl: server.url, pollIntervalSeconds: 3600 })
+  const stop = main.startWorker(fake.orca, timer)
+  try {
+    const retryMs = await waitFor(retryScheduled.promise, 2000, '429 Retry-After did not schedule a clamped backoff poll')
+    assert.equal(retryMs, 1000)
+    assert.equal(scheduled[0].ms, 3600000)
+    assert.equal(scheduled[0].cleared, true)
+    const retryEntry = scheduled[scheduled.length - 1]
+    retryEntry.callback()
+    await waitFor(secondPreflight.promise, 2000, 'backoff poll did not trigger another request')
+    assert.equal(preflightCount, 2)
+    assert.ok(!fake.logs.join('\n').includes(SECRET))
+  } finally {
+    stop()
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('aborts a stale in-flight refresh and reruns when configPath changes', async () => {
+  const aRequested = Promise.withResolvers<void>()
+  const aResponseEnded = Promise.withResolvers<void>()
+  const releaseA = Promise.withResolvers<void>()
+  let aPreflightCount = 0
+  const serverA = await startServer((url, response) => {
+    if (url.endsWith('/billing/preflight')) {
+      aPreflightCount += 1
+      if (aPreflightCount === 1) aRequested.resolve()
+      void releaseA.promise.then(() => {
+        try {
+          response.end(JSON.stringify(STALE_PREFLIGHT))
+        } catch {
+        } finally {
+          aResponseEnded.resolve()
+        }
+      })
+      return
+    }
+    if (url.endsWith('/wallet/balance')) {
+      response.end(JSON.stringify(HEALTHY_WALLET))
+      return
+    }
+    response.statusCode = 404
+    response.end(JSON.stringify({ error: 'not found' }))
+  })
+  const serverB = await startServer(healthyHandler)
+  const configA = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-a', apiUrl: serverA.url } }
+  })
+  const configB = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-b', apiUrl: serverB.url } }
+  })
+  const fake = createFakeWorker({ configPath: configA.path, pollIntervalSeconds: 3600 })
+  const appliedB = Promise.withResolvers<unknown>()
+  fake.onPost((post) => {
+    if (post.event !== 'quota.changed') return
+    if (fieldOf(fieldOf(post.payload, 'snapshot'), 'workspaceId') === 'ws-b') appliedB.resolve(post.payload)
+  })
+  const stop = main.startWorker(fake.orca)
+  try {
+    await waitFor(aRequested.promise, 2000, 'initial config A refresh did not start')
+    fake.settings.configPath = configB.path
+    fake.emitSettingChange('configPath')
+    const payloadB = await waitFor(appliedB.promise, 2000, 'settings change did not rerun refresh')
+    assert.equal(fieldOf(payloadB, 'error'), null)
+    assert.equal(fieldOf(fieldOf(payloadB, 'snapshot'), 'workspaceId'), 'ws-b')
+
+    releaseA.resolve()
+    await waitFor(aResponseEnded.promise, 1000, 'stale server A response did not settle')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const finalState = await fake.request('quota.get')
+    assert.equal(finalState.snapshot?.workspaceId, 'ws-b')
+    assert.equal(finalState.snapshot?.fiveHour?.remainingPercent, 90)
+    assert.equal(finalState.error, null)
+    const broadcastWorkspaces = fake.posts
+      .filter((post) => post.event === 'quota.changed')
+      .map((post) => fieldOf(fieldOf(post.payload, 'snapshot'), 'workspaceId'))
+    assert.ok(broadcastWorkspaces.includes('ws-b'))
+    assert.ok(!broadcastWorkspaces.includes('ws-a'))
+    const lastUpdate = fake.statusUpdates[fake.statusUpdates.length - 1]
+    assert.equal(fieldOf(lastUpdate, 'text'), 'OpenDesign 5h 90% · 7d 98%')
+    assert.equal(fieldOf(lastUpdate, 'tone'), 'neutral')
+    assert.ok(!fake.logs.join('\n').includes(SECRET))
+  } finally {
+    releaseA.resolve()
+    stop()
+    await serverA.close()
+    await serverB.close()
+    await rm(configA.dir, { recursive: true, force: true })
+    await rm(configB.dir, { recursive: true, force: true })
   }
 })
 
