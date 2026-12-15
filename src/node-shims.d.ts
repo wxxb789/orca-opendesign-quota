@@ -1,0 +1,37 @@
+declare module 'node:fs/promises' {
+  export function readFile(path: string, encoding: 'utf8'): Promise<string>
+  export function writeFile(path: string, data: string, encoding?: 'utf8'): Promise<void>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+}
+
+declare module 'node:os' {
+  export function homedir(): string
+  export function tmpdir(): string
+}
+
+declare module 'node:path' {
+  export function join(...parts: string[]): string
+}
+
+declare module 'node:http' {
+  export interface IncomingMessage {
+    url?: string
+    method?: string
+    headers: Record<string, string | string[] | undefined>
+  }
+  export interface ServerResponse {
+    statusCode: number
+    setHeader(name: string, value: string): void
+    end(body?: string): void
+  }
+  export interface AddressInfo {
+    port: number
+  }
+  export interface Server {
+    listen(port: number, host: string, callback?: () => void): Server
+    close(callback?: (error?: Error) => void): Server
+    address(): AddressInfo | string | null
+  }
+  export function createServer(handler: (request: IncomingMessage, response: ServerResponse) => void): Server
+}

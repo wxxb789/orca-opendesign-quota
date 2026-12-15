@@ -1,0 +1,82 @@
+{
+  "manifestVersion": 2,
+  "id": "opendesign-quota",
+  "name": "OpenDesign Quota",
+  "version": "0.1.0",
+  "description": "Shows OpenDesign subscription quota windows, wallet balance and reset times in the status bar and a sidebar panel.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "quota",
+        "text": "OpenDesign",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "OpenDesign quota",
+        "alignment": "left",
+        "command": "refresh"
+      }
+    ],
+    "panels": [
+      {
+        "id": "opendesign-quota",
+        "title": "OpenDesign Quota",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "refresh",
+        "title": "OpenDesign Quota: Refresh",
+        "when": "global"
+      },
+      {
+        "id": "openPanel",
+        "title": "OpenDesign Quota: Refresh and Locate Panel",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "pollIntervalSeconds",
+        "title": "Poll interval (seconds)",
+        "description": "How often the worker refreshes quota from the OpenDesign API.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 5,
+        "maximum": 3600
+      },
+      {
+        "key": "configPath",
+        "title": "Config file path",
+        "description": "Path to the OpenDesign CLI config file. Defaults to ~/.amr/config.json.",
+        "type": "string",
+        "default": "~/.amr/config.json",
+        "placeholder": "~/.amr/config.json"
+      },
+      {
+        "key": "apiBaseUrl",
+        "title": "API base URL",
+        "description": "OpenDesign API base URL.",
+        "type": "string",
+        "default": "https://amr-api.open-design.ai",
+        "placeholder": "https://amr-api.open-design.ai"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

@@ -1,0 +1,333 @@
+import { assert, mockHost, mountWorker, test, type MockHost } from 'orca/testing'
+import type { JsonValue } from 'orca'
+import { createServer, type ServerResponse } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as main from './worker'
+import { QuotaError, STORAGE_SNAPSHOT_KEY, type QuotaSnapshot } from './quota'
+
+const SECRET = 'od_test_worker_key_9c4e1a'
+
+const HEALTHY_PREFLIGHT = {
+  schemaVersion: 1,
+  workspaceId: 'ws-remote',
+  generatedAt: '2026-12-15T06:38:11.549Z',
+  balanceUsd: '1.0000',
+  codingPlan: {
+    tier: 'go',
+    eligible: true,
+    windows: [
+      {
+        policyId: '5h',
+        durationSeconds: 18000,
+        usedCredits: '5000',
+        limitCredits: '50000',
+        remainingCredits: '45000',
+        windowStart: '2026-12-15T04:27:27.000Z',
+        resetsAt: '2026-12-15T09:27:27.000Z'
+      },
+      {
+        policyId: '7d',
+        durationSeconds: 604800,
+        usedCredits: '3000',
+        limitCredits: '150000',
+        remainingCredits: '147000',
+        windowStart: '2026-12-14T13:27:27.000Z',
+        resetsAt: '2026-12-21T13:27:27.000Z'
+      }
+    ]
+  },
+  modelCovered: true,
+  funding: 'coding_plan'
+}
+
+const HEALTHY_WALLET = {
+  balanceUsd: '1.0000',
+  expiresAt: '2027-01-14T13:27:27.000Z',
+  updatedAt: '2026-12-14T13:28:34.176Z',
+  workspaceId: 'ws-remote'
+}
+
+const CACHED_SNAPSHOT: QuotaSnapshot = {
+  workspaceId: 'ws-cached',
+  planTier: 'go',
+  planEligible: true,
+  funding: 'coding_plan',
+  modelCovered: true,
+  fiveHour: {
+    key: 'fiveHour',
+    durationSeconds: 18000,
+    usedCredits: 25000,
+    limitCredits: 50000,
+    remainingCredits: 25000,
+    remainingPercent: 50,
+    usedPercent: 50,
+    resetsAt: 1_800_000_000_000,
+    windowStart: 1_799_982_000_000
+  },
+  sevenDay: {
+    key: 'sevenDay',
+    durationSeconds: 604800,
+    usedCredits: 75000,
+    limitCredits: 150000,
+    remainingCredits: 75000,
+    remainingPercent: 50,
+    usedPercent: 50,
+    resetsAt: 1_800_500_000_000,
+    windowStart: 1_799_900_000_000
+  },
+  wallet: { balanceUsd: 1, expiresAt: 1_801_000_000_000, updatedAt: 1_799_900_000_000 },
+  minRemainingPercent: 50,
+  tone: 'default',
+  fetchedAt: 1_799_900_000_000,
+  generatedAt: 1_799_900_000_000
+}
+
+const CACHED_SNAPSHOT_JSON = CACHED_SNAPSHOT as unknown as JsonValue
+
+function fieldOf(value: unknown, key: string): unknown {
+  if (typeof value === 'object' && value !== null && Object.prototype.hasOwnProperty.call(value, key)) {
+    return Object.getOwnPropertyDescriptor(value, key)?.value
+  }
+  return undefined
+}
+
+function lastStatusUpdate(host: MockHost): unknown {
+  const calls = host.callsOf('statusBar.update')
+  const last = calls[calls.length - 1]
+  return fieldOf(last, 'params') ?? last
+}
+
+async function startServer(handler: (url: string, response: ServerResponse) => void) {
+  const requests: { url: string; auth: string | undefined }[] = []
+  const server = createServer((request, response) => {
+    const url = request.url ?? ''
+    const auth = request.headers.authorization
+    requests.push({ url, auth: typeof auth === 'string' ? auth : undefined })
+    response.setHeader('content-type', 'application/json')
+    handler(url, response)
+  })
+  const listening = Promise.withResolvers<void>()
+  server.listen(0, '127.0.0.1', () => listening.resolve())
+  await listening.promise
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: () => {
+      const closed = Promise.withResolvers<void>()
+      server.close(() => closed.resolve())
+      return closed.promise
+    }
+  }
+}
+
+async function withTempConfig(contents: unknown): Promise<{ dir: string; path: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-opendesign-quota-worker-'))
+  const path = join(dir, 'config.json')
+  await writeFile(path, JSON.stringify(contents))
+  return { dir, path }
+}
+
+test('refreshes from loopback API, updates status bar, caches non-secret snapshot and supports commands', async () => {
+  const server = await startServer((url, response) => {
+    if (url === '/api/v1/workspaces') {
+      response.end(JSON.stringify({ items: [{ workspaceId: 'ws-remote', isDefault: true, lifecycleState: 'active' }] }))
+      return
+    }
+    if (url === '/api/v1/workspaces/ws-remote/billing/preflight') {
+      response.end(JSON.stringify(HEALTHY_PREFLIGHT))
+      return
+    }
+    if (url === '/api/v1/workspaces/ws-remote/wallet/balance') {
+      response.end(JSON.stringify(HEALTHY_WALLET))
+      return
+    }
+    response.statusCode = 404
+    response.end(JSON.stringify({ error: 'not found' }))
+  })
+  const config = await withTempConfig({ profiles: { prod: { controlKey: SECRET } } })
+  try {
+    const host = mockHost({
+      settings: { configPath: config.path, apiBaseUrl: server.url, pollIntervalSeconds: 3600 }
+    })
+    const worker = await mountWorker(main, { host })
+
+    const state = await worker.request('quota.refresh')
+    assert.equal(state.error, null)
+    assert.ok(state.snapshot)
+    assert.equal(state.snapshot.workspaceId, 'ws-remote')
+    assert.equal(state.snapshot.fiveHour?.remainingPercent, 90)
+    assert.equal(state.snapshot.sevenDay?.remainingPercent, 98)
+    assert.equal(state.snapshot.tone, 'default')
+    assert.equal(state.updatedAt, state.snapshot.fetchedAt)
+    assert.equal(state.refreshing, false)
+
+    assert.deepEqual(
+      server.requests.map((entry) => entry.url),
+      [
+        '/api/v1/workspaces',
+        '/api/v1/workspaces/ws-remote/billing/preflight',
+        '/api/v1/workspaces/ws-remote/wallet/balance'
+      ]
+    )
+    assert.ok(server.requests.every((entry) => entry.auth === `Bearer ${SECRET}`))
+
+    let update = lastStatusUpdate(host)
+    assert.equal(fieldOf(update, 'id'), 'quota')
+    assert.equal(fieldOf(update, 'text'), 'OpenDesign 5h 90% · 7d 98%')
+    assert.equal(fieldOf(update, 'tone'), 'neutral')
+    assert.match(String(fieldOf(update, 'tooltip')), /Wallet: \$1\.00/)
+    assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
+
+    const stored = host.data().storage[STORAGE_SNAPSHOT_KEY]
+    assert.ok(stored)
+    assert.ok(!JSON.stringify(host.data().storage).includes(SECRET))
+    assert.ok(!JSON.stringify(host.data().settings).includes(SECRET))
+    assert.ok(!worker.logs.join('\n').includes(SECRET))
+
+    const commandResult = await worker.command('refresh')
+    assert.equal(commandResult, 'OpenDesign Quota refreshed.')
+    update = lastStatusUpdate(host)
+    assert.equal(fieldOf(update, 'text'), 'OpenDesign 5h 90% · 7d 98%')
+
+    const openPanelResult = await worker.command('openPanel')
+    assert.match(String(openPanelResult), /OpenDesign Quota refreshed/)
+
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('surfaces 401 as a sanitized error, keeps cached snapshot and marks status bar danger', async () => {
+  const server = await startServer((_url, response) => {
+    response.statusCode = 401
+    response.end(JSON.stringify({ error: 'unauthorized', echo: SECRET }))
+  })
+  const config = await withTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-err' } } })
+  try {
+    const host = mockHost({
+      storage: { [STORAGE_SNAPSHOT_KEY]: CACHED_SNAPSHOT_JSON },
+      settings: { configPath: config.path, apiBaseUrl: server.url, pollIntervalSeconds: 3600 }
+    })
+    const worker = await mountWorker(main, { host })
+    const state = await worker.request('quota.refresh')
+
+    assert.equal(state.error?.code, 'unauthorized')
+    assert.equal(state.error?.status, 401)
+    assert.ok(state.error && !state.error.message.includes(SECRET))
+    assert.equal(state.snapshot?.workspaceId, 'ws-cached')
+    assert.equal(state.updatedAt, CACHED_SNAPSHOT.fetchedAt)
+    assert.equal(state.refreshing, false)
+
+    const update = lastStatusUpdate(host)
+    assert.equal(fieldOf(update, 'tone'), 'danger')
+    assert.match(String(fieldOf(update, 'text')), /OpenDesign 5h 50% · 7d 50% !/)
+    assert.match(String(fieldOf(update, 'tooltip')), /HTTP 401/)
+    assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
+
+    assert.deepEqual(host.data().storage[STORAGE_SNAPSHOT_KEY], CACHED_SNAPSHOT)
+    assert.ok(!JSON.stringify(host.data().storage).includes(SECRET))
+    assert.ok(!worker.logs.join('\n').includes(SECRET))
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('reports missing config without making network calls', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-opendesign-quota-missing-'))
+  const missingPath = join(dir, 'does-not-exist.json')
+  try {
+    const host = mockHost({
+      settings: { configPath: missingPath, apiBaseUrl: 'http://127.0.0.1:1', pollIntervalSeconds: 3600 }
+    })
+    const worker = await mountWorker(main, { host })
+    const state = await worker.request('quota.refresh')
+    assert.equal(state.error?.code, 'missing_config')
+    assert.match(state.error?.message ?? '', /config file not found/)
+    assert.equal(state.snapshot, null)
+    const update = lastStatusUpdate(host)
+    assert.equal(fieldOf(update, 'tone'), 'danger')
+    assert.equal(fieldOf(update, 'text'), 'OpenDesign error')
+    assert.deepEqual(worker.refusals, [])
+    assert.deepEqual(host.refusals, [])
+    await worker.deactivate()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('poller ticks on interval, reschedules and cancels cleanly', async () => {
+  const scheduled: { callback: () => void; ms: number; cleared: boolean }[] = []
+  const timer = {
+    set(callback: () => void, ms: number) {
+      const entry = { callback, ms, cleared: false }
+      scheduled.push(entry)
+      return entry
+    },
+    clear(handle: unknown) {
+      for (const entry of scheduled) {
+        if (entry === handle) entry.cleared = true
+      }
+    }
+  }
+  let interval = 5000
+  let ticks = 0
+  const poller = main.createPoller(
+    () => interval,
+    () => {
+      ticks += 1
+    },
+    timer
+  )
+  poller.schedule()
+  assert.equal(scheduled.length, 1)
+  assert.equal(scheduled[0].ms, 5000)
+  assert.equal(scheduled[0].cleared, false)
+
+  scheduled[0].callback()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(ticks, 1)
+  assert.equal(scheduled.length, 2)
+  assert.equal(scheduled[0].cleared, false)
+  assert.equal(scheduled[1].ms, 5000)
+
+  interval = 7000
+  poller.reschedule()
+  assert.equal(scheduled[1].cleared, true)
+  assert.equal(scheduled.length, 3)
+  assert.equal(scheduled[2].ms, 7000)
+  assert.equal(scheduled[2].cleared, false)
+
+  poller.cancel()
+  assert.equal(scheduled[2].cleared, true)
+  scheduled[2].callback()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(ticks, 1)
+  assert.equal(scheduled.length, 3)
+})
+
+test('wraps worker errors into panel-safe error info', () => {
+  assert.deepEqual(main.toErrorInfo(new QuotaError('rate_limited', 'slow down', { status: 429, retryAfterMs: 1000 })), {
+    code: 'rate_limited',
+    message: 'slow down',
+    status: 429,
+    retryAfterMs: 1000
+  })
+  const unexpected = main.toErrorInfo(new Error(`boom ${SECRET}`))
+  assert.equal(unexpected.code, 'unexpected_error')
+  assert.ok(!unexpected.message.includes(SECRET))
+})
