@@ -1,8 +1,9 @@
 export const DEFAULT_API_BASE_URL = 'https://amr-api.open-design.ai'
 export const DEFAULT_CONFIG_PATH = '~/.amr/config.json'
-export const DEFAULT_POLL_INTERVAL_SECONDS = 60
-export const MIN_POLL_INTERVAL_SECONDS = 5
+export const DEFAULT_POLL_INTERVAL_SECONDS = 300
+export const MIN_POLL_INTERVAL_SECONDS = 60
 export const MAX_POLL_INTERVAL_SECONDS = 3600
+export const MANUAL_REFRESH_COOLDOWN_MS = 15_000
 export const MIN_RETRY_AFTER_MS = 1000
 export const MAX_RETRY_AFTER_MS = MAX_POLL_INTERVAL_SECONDS * 1000
 export const STATUS_BAR_ITEM_ID = 'quota'

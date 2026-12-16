@@ -7,6 +7,8 @@ import {
   DEFAULT_API_BASE_URL,
   DEFAULT_CONFIG_PATH,
   DEFAULT_POLL_INTERVAL_SECONDS,
+  MANUAL_REFRESH_COOLDOWN_MS,
+  MAX_POLL_INTERVAL_SECONDS,
   MAX_STATUS_BAR_TEXT_LENGTH,
   QuotaError,
   STATUS_BAR_ITEM_ID,
@@ -240,7 +242,8 @@ interface ActiveRefresh {
 export function startWorker(
   orca: OrcaWorkerApi,
   timer: PollTimer = defaultPollTimer,
-  openPanel: PanelOpener = defaultPanelOpener
+  openPanel: PanelOpener = defaultPanelOpener,
+  now: () => number = Date.now
 ): () => void {
   let state: QuotaState = {
     snapshot: null,
@@ -254,16 +257,17 @@ export function startWorker(
   let pollIntervalMs = DEFAULT_POLL_INTERVAL_SECONDS * 1000
   let settingsRevision = 0
   let rerunNeeded = false
-  let retryDelayMs: number | null = null
+  let nextPollDelayMs: number | null = null
+  let consecutiveErrors = 0
   let backoffActive = false
   const disposables: Disposable[] = []
   let settingsDisposable: Disposable | null = null
 
   const poller = createPoller(
     () => {
-      if (retryDelayMs !== null) {
-        const delay = retryDelayMs
-        retryDelayMs = null
+      if (nextPollDelayMs !== null) {
+        const delay = nextPollDelayMs
+        nextPollDelayMs = null
         return delay
       }
       return pollIntervalMs
@@ -273,15 +277,21 @@ export function startWorker(
   )
 
   function applyPollDelayForOutcome(error: QuotaErrorInfo | null): void {
-    const retryMs = error?.code === 'rate_limited' ? clampRetryAfterMs(error.retryAfterMs) : null
-    if (retryMs !== null) {
-      retryDelayMs = retryMs
+    if (error !== null) {
+      consecutiveErrors += 1
+      const maxPollMs = MAX_POLL_INTERVAL_SECONDS * 1000
+      const expBackoffMs = Math.min(maxPollMs, pollIntervalMs * Math.pow(2, Math.min(consecutiveErrors, 10)))
+      const retryAfterMs = error.code === 'rate_limited' ? clampRetryAfterMs(error.retryAfterMs) : null
+      nextPollDelayMs = retryAfterMs !== null ? Math.max(expBackoffMs, retryAfterMs) : expBackoffMs
       backoffActive = true
       poller.reschedule()
-    } else if (backoffActive) {
-      backoffActive = false
-      retryDelayMs = null
-      poller.reschedule()
+    } else {
+      consecutiveErrors = 0
+      if (backoffActive) {
+        backoffActive = false
+        nextPollDelayMs = null
+        poller.reschedule()
+      }
     }
   }
 
@@ -316,7 +326,7 @@ export function startWorker(
     rerunNeeded = false
     const revision = settingsRevision
     const controller = new AbortController()
-    const attemptAt = Date.now()
+    const attemptAt = now()
     state = { ...state, refreshing: true, lastAttemptAt: attemptAt }
     const run = (async (): Promise<QuotaState> => {
       let outcomeError: QuotaErrorInfo | null = null
@@ -328,13 +338,13 @@ export function startWorker(
           pollIntervalMs = nextPollMs
           poller.reschedule()
         }
-        const now = Date.now()
+        const fetchedNow = now()
         try {
           const snapshot = await fetchQuotaSnapshot({
             configPath: settings.configPath,
             ...(settings.apiBaseUrlOverride !== null ? { apiBaseUrl: settings.apiBaseUrlOverride } : {}),
             signal: controller.signal,
-            now: () => now
+            now: () => fetchedNow
           })
           if (revision !== settingsRevision || controller.signal.aborted || disposed) return getState()
           state = {
@@ -386,7 +396,7 @@ export function startWorker(
     return promise
   }
 
-  function refresh(options: { broadcast: boolean }): Promise<QuotaState> {
+  function refresh(options: { broadcast: boolean; manual?: boolean }): Promise<QuotaState> {
     if (disposed) return Promise.resolve(getState())
     if (active) {
       if (!rerunNeeded) {
@@ -397,12 +407,21 @@ export function startWorker(
       }
       return active.promise.then(() => refresh(options))
     }
+    if (options.manual && state.lastAttemptAt !== null) {
+      const sinceLastAttempt = now() - state.lastAttemptAt
+      if (sinceLastAttempt >= 0 && sinceLastAttempt < MANUAL_REFRESH_COOLDOWN_MS) {
+        return Promise.resolve(getState())
+      }
+    }
     return beginRefresh(options.broadcast)
   }
 
   function invalidateSettings(): void {
     settingsRevision += 1
     rerunNeeded = true
+    consecutiveErrors = 0
+    backoffActive = false
+    nextPollDelayMs = null
     if (active) {
       active.controller.abort()
     } else if (!disposed) {
@@ -412,6 +431,7 @@ export function startWorker(
 
   async function bootstrap(): Promise<void> {
     const revision = settingsRevision
+    let freshCacheRemainingMs: number | null = null
     try {
       const settings = await readSettings()
       pollIntervalMs = settings.pollIntervalSeconds * 1000
@@ -419,11 +439,20 @@ export function startWorker(
       if (!disposed && revision === settingsRevision && isQuotaSnapshot(cached)) {
         state = { ...state, snapshot: cached, updatedAt: cached.fetchedAt }
         await updateStatusBar()
+        const age = now() - cached.fetchedAt
+        if (age >= 0 && age < pollIntervalMs) {
+          freshCacheRemainingMs = Math.max(1, pollIntervalMs - age)
+        }
       }
     } catch (error) {
       orca.log(`OpenDesign quota startup failed (${errorCode(error)}).`)
     }
     if (disposed) return
+    if (freshCacheRemainingMs !== null) {
+      nextPollDelayMs = freshCacheRemainingMs
+      poller.schedule()
+      return
+    }
     poller.schedule()
     void refresh({ broadcast: true })
   }
@@ -439,13 +468,13 @@ export function startWorker(
   disposables.push(
     orca.panels.handle('quota.refresh', async () => {
       await ready
-      return refresh({ broadcast: true })
+      return refresh({ broadcast: true, manual: true })
     })
   )
   disposables.push(
     orca.commands.register('refresh', async () => {
       await ready
-      const next = await refresh({ broadcast: true })
+      const next = await refresh({ broadcast: true, manual: true })
       if (next.error) return `OpenDesign Quota: ${next.error.message}`
       return 'OpenDesign Quota refreshed.'
     })
@@ -454,10 +483,17 @@ export function startWorker(
     orca.commands.register('openPanel', async () => {
       const openedPromise = openPanel().catch(() => false)
       await ready
-      const [opened, next] = await Promise.all([openedPromise, refresh({ broadcast: true })])
-      if (next.error) return `OpenDesign Quota: ${next.error.message}`
-      if (opened) return 'OpenDesign Quota panel opened and refreshed.'
-      return 'OpenDesign Quota refreshed. Open the OpenDesign Quota panel from the right sidebar.'
+      const snapshotAge = state.snapshot ? now() - state.snapshot.fetchedAt : Number.POSITIVE_INFINITY
+      const needsRefresh = state.snapshot === null || snapshotAge < 0 || snapshotAge >= pollIntervalMs
+      if (needsRefresh) {
+        const [opened, next] = await Promise.all([openedPromise, refresh({ broadcast: true })])
+        if (next.error) return `OpenDesign Quota: ${next.error.message}`
+        if (opened) return 'OpenDesign Quota panel opened and refreshed.'
+        return 'OpenDesign Quota refreshed. Open the OpenDesign Quota panel from the right sidebar.'
+      }
+      const opened = await openedPromise
+      if (opened) return 'OpenDesign Quota panel opened.'
+      return 'Open the OpenDesign Quota panel from the right sidebar.'
     })
   )
 

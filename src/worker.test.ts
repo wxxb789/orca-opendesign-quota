@@ -192,6 +192,7 @@ type FakePanelHandler = (input: unknown, context: FakePanelContext) => unknown
 interface FakeWorkerHandle {
   orca: OrcaWorkerApi
   settings: Record<string, JsonValue>
+  storage: Record<string, JsonValue>
   posts: FakeWorkerPost[]
   statusUpdates: unknown[]
   logs: string[]
@@ -201,9 +202,12 @@ interface FakeWorkerHandle {
   runCommand(commandId: string): Promise<unknown>
 }
 
-function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorkerHandle {
+function createFakeWorker(
+  initialSettings: Record<string, JsonValue>,
+  initialStorage: Record<string, JsonValue> = {}
+): FakeWorkerHandle {
   const settings: Record<string, JsonValue> = { pollIntervalSeconds: 3600, ...initialSettings }
-  const storage: Record<string, JsonValue> = {}
+  const storage: Record<string, JsonValue> = { ...initialStorage }
   const settingListeners: ((change: { key: string }) => void)[] = []
   const panelHandlers = new Map<string, FakePanelHandler>()
   const postListeners: ((post: FakeWorkerPost) => void)[] = []
@@ -286,6 +290,7 @@ function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorke
   return {
     orca,
     settings,
+    storage,
     posts,
     statusUpdates,
     logs,
@@ -390,7 +395,7 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
   }
 })
 
-test('openPanel command invokes the panel opener and refreshes quota', async () => {
+test('openPanel command opens panel without spamming API when snapshot is fresh, and refreshes when stale', async () => {
   const server = await startServer(healthyHandler)
   const config = await withTempConfig({
     profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-open', apiUrl: server.url } }
@@ -398,24 +403,132 @@ test('openPanel command invokes the panel opener and refreshes quota', async () 
   try {
     let openCalls = 0
     let openerResult = true
-    const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 3600 })
-    const stop = main.startWorker(fake.orca, undefined, async () => {
-      openCalls += 1
-      return openerResult
+    let clock = 1_800_000_000_000
+    const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 300 })
+    const initialBroadcast = Promise.withResolvers<void>()
+    fake.onPost((post) => {
+      if (post.event === 'quota.changed') initialBroadcast.resolve()
     })
+    const stop = main.startWorker(
+      fake.orca,
+      undefined,
+      async () => {
+        openCalls += 1
+        return openerResult
+      },
+      () => clock
+    )
     try {
+      await waitFor(initialBroadcast.promise, 2000, 'initial refresh did not finish')
+      const countAfterStartup = server.requests.length
+      assert.ok(countAfterStartup >= 2)
+
+      clock += 30_000
       const openedMessage = await fake.runCommand('openPanel')
       assert.equal(openCalls, 1)
-      assert.equal(openedMessage, 'OpenDesign Quota panel opened and refreshed.')
+      assert.equal(openedMessage, 'OpenDesign Quota panel opened.')
+      assert.equal(server.requests.length, countAfterStartup)
 
       openerResult = false
+      clock += 30_000
       const fallbackMessage = await fake.runCommand('openPanel')
       assert.equal(openCalls, 2)
-      assert.match(String(fallbackMessage), /OpenDesign Quota refreshed\. Open the OpenDesign Quota panel/)
+      assert.equal(fallbackMessage, 'Open the OpenDesign Quota panel from the right sidebar.')
+      assert.equal(server.requests.length, countAfterStartup)
+
+      openerResult = true
+      clock += 300_000
+      const staleMessage = await fake.runCommand('openPanel')
+      assert.equal(openCalls, 3)
+      assert.equal(staleMessage, 'OpenDesign Quota panel opened and refreshed.')
+      assert.ok(server.requests.length > countAfterStartup)
     } finally {
       stop()
     }
   } finally {
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('startup skips immediate API call when cached snapshot is fresh and schedules remaining poll time', async () => {
+  const server = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-startup-fresh', apiUrl: server.url } }
+  })
+  const clock = 1_800_000_120_000
+  const freshCached: QuotaSnapshot = {
+    ...CACHED_SNAPSHOT,
+    fetchedAt: clock - 120_000
+  }
+  const scheduled: { callback: () => void; ms: number; cleared: boolean }[] = []
+  const pollScheduled = Promise.withResolvers<number>()
+  const timer = {
+    set(callback: () => void, ms: number) {
+      const entry = { callback, ms, cleared: false }
+      scheduled.push(entry)
+      pollScheduled.resolve(ms)
+      return entry
+    },
+    clear(handle: unknown) {
+      for (const entry of scheduled) {
+        if (entry === handle) entry.cleared = true
+      }
+    }
+  }
+  const fake = createFakeWorker(
+    { configPath: config.path, pollIntervalSeconds: 300 },
+    { [STORAGE_SNAPSHOT_KEY]: freshCached as unknown as JsonValue }
+  )
+  const stop = main.startWorker(fake.orca, timer, undefined, () => clock)
+  try {
+    const firstDelay = await waitFor(pollScheduled.promise, 2000, 'startup did not schedule remaining poll delay')
+    assert.equal(firstDelay, 180_000)
+    assert.equal(server.requests.length, 0)
+    const state = await fake.request('quota.get')
+    assert.equal(state.snapshot?.workspaceId, 'ws-cached')
+    assert.equal(state.updatedAt, freshCached.fetchedAt)
+    assert.equal(state.error, null)
+  } finally {
+    stop()
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('manual refresh enforces cooldown and allows refresh again after cooldown elapses', async () => {
+  const server = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-cooldown', apiUrl: server.url } }
+  })
+  let clock = 1_800_000_000_000
+  const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 300 })
+  const initialBroadcast = Promise.withResolvers<void>()
+  fake.onPost((post) => {
+    if (post.event === 'quota.changed') initialBroadcast.resolve()
+  })
+  const stop = main.startWorker(fake.orca, undefined, undefined, () => clock)
+  try {
+    await waitFor(initialBroadcast.promise, 2000, 'initial refresh did not complete')
+    const countAfterStartup = server.requests.length
+    assert.ok(countAfterStartup >= 2)
+
+    clock += 5_000
+    const cooledPanelState = await fake.request('quota.refresh')
+    assert.equal(cooledPanelState.error, null)
+    assert.equal(server.requests.length, countAfterStartup)
+
+    clock += 5_000
+    const cooledCmdResult = await fake.runCommand('refresh')
+    assert.equal(cooledCmdResult, 'OpenDesign Quota refreshed.')
+    assert.equal(server.requests.length, countAfterStartup)
+
+    clock += 6_000
+    const freshState = await fake.request('quota.refresh')
+    assert.equal(freshState.error, null)
+    assert.ok(server.requests.length > countAfterStartup)
+  } finally {
+    stop()
     await server.close()
     await rm(config.dir, { recursive: true, force: true })
   }
@@ -629,26 +742,41 @@ test('ignores corrupted cached snapshot entries in storage', async () => {
   }
 })
 
-test('honors clamped 429 Retry-After when scheduling the next poll', async () => {
+test('applies exponential backoff on consecutive errors and honors larger 429 Retry-After', async () => {
   let preflightCount = 0
-  const secondPreflight = Promise.withResolvers<void>()
+  let responseStatus = 500
+  let retryAfterHeader: string | null = null
   const server = await startServer((url, response) => {
     if (url.endsWith('/billing/preflight')) {
       preflightCount += 1
-      if (preflightCount === 2) secondPreflight.resolve()
+      if (responseStatus === 200) {
+        response.end(JSON.stringify(HEALTHY_PREFLIGHT))
+        return
+      }
+    } else if (url.endsWith('/wallet/balance') && responseStatus === 200) {
+      response.end(JSON.stringify(HEALTHY_WALLET))
+      return
     }
-    response.statusCode = 429
-    response.setHeader('retry-after', '0.5')
-    response.end(JSON.stringify({ error: 'rate limited' }))
+    response.statusCode = responseStatus
+    if (retryAfterHeader !== null) response.setHeader('retry-after', retryAfterHeader)
+    response.end(JSON.stringify({ error: responseStatus === 429 ? 'rate limited' : 'server error' }))
   })
   const config = await withTempConfig({ profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-429' } } })
   const scheduled: { callback: () => void; ms: number; cleared: boolean }[] = []
-  const retryScheduled = Promise.withResolvers<number>()
+  const waitForDelay = (expectedMs: number) => {
+    const deferred = Promise.withResolvers<number>()
+    const check = () => {
+      const found = scheduled.find((entry) => entry.ms === expectedMs && !entry.cleared)
+      if (found) deferred.resolve(found.ms)
+    }
+    return { deferred, check }
+  }
+  const listeners: (() => void)[] = []
   const timer = {
     set(callback: () => void, ms: number) {
       const entry = { callback, ms, cleared: false }
       scheduled.push(entry)
-      if (ms === 1000) retryScheduled.resolve(ms)
+      for (const listener of [...listeners]) listener()
       return entry
     },
     clear(handle: unknown) {
@@ -657,17 +785,47 @@ test('honors clamped 429 Retry-After when scheduling the next poll', async () =>
       }
     }
   }
-  const fake = createFakeWorker({ configPath: config.path, apiBaseUrl: server.url, pollIntervalSeconds: 3600 })
+  const fake = createFakeWorker({ configPath: config.path, apiBaseUrl: server.url, pollIntervalSeconds: 60 })
+  const firstBackoff = waitForDelay(120_000)
+  listeners.push(firstBackoff.check)
   const stop = main.startWorker(fake.orca, timer)
   try {
-    const retryMs = await waitFor(retryScheduled.promise, 2000, '429 Retry-After did not schedule a clamped backoff poll')
-    assert.equal(retryMs, 1000)
-    assert.equal(scheduled[0].ms, 3600000)
+    // 1st error (500): 2x pollIntervalMs = 120_000
+    const delay1 = await waitFor(firstBackoff.deferred.promise, 2000, '1st error did not schedule 2x backoff')
+    assert.equal(delay1, 120_000)
+    assert.equal(scheduled[0].ms, 60_000)
     assert.equal(scheduled[0].cleared, true)
-    const retryEntry = scheduled[scheduled.length - 1]
-    retryEntry.callback()
-    await waitFor(secondPreflight.promise, 2000, 'backoff poll did not trigger another request')
+
+    // 2nd error (500): 4x pollIntervalMs = 240_000
+    const secondBackoff = waitForDelay(240_000)
+    listeners.push(secondBackoff.check)
+    scheduled[scheduled.length - 1].callback()
+    const delay2 = await waitFor(secondBackoff.deferred.promise, 2000, '2nd error did not schedule 4x backoff')
+    assert.equal(delay2, 240_000)
     assert.equal(preflightCount, 2)
+
+    // 3rd error (429 with Retry-After: 900s > 8x=480s): honors Retry-After (900_000)
+    responseStatus = 429
+    retryAfterHeader = '900'
+    const thirdBackoff = waitForDelay(900_000)
+    listeners.push(thirdBackoff.check)
+    scheduled[scheduled.length - 1].callback()
+    const delay3 = await waitFor(thirdBackoff.deferred.promise, 2000, '429 Retry-After did not override smaller exp backoff')
+    assert.equal(delay3, 900_000)
+    assert.equal(preflightCount, 3)
+
+    // 4th attempt succeeds: resets backoff back to base pollIntervalMs (60_000)
+    responseStatus = 200
+    retryAfterHeader = null
+    const resetSchedule = Promise.withResolvers<number>()
+    const countBeforeRecovery = scheduled.length
+    listeners.push(() => {
+      const latest = scheduled[scheduled.length - 1]
+      if (scheduled.length > countBeforeRecovery && latest.ms === 60_000) resetSchedule.resolve(latest.ms)
+    })
+    scheduled[scheduled.length - 1].callback()
+    const recoveredDelay = await waitFor(resetSchedule.promise, 2000, 'recovery did not reset poll interval')
+    assert.equal(recoveredDelay, 60_000)
     assert.ok(!fake.logs.join('\n').includes(SECRET))
   } finally {
     stop()

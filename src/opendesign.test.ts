@@ -327,14 +327,15 @@ test('formats percentages, credits, USD, timestamps and status bar strings', () 
 })
 
 test('normalizes poll intervals', () => {
-  assert.equal(normalizePollIntervalSeconds(undefined), 60)
-  assert.equal(normalizePollIntervalSeconds(null), 60)
-  assert.equal(normalizePollIntervalSeconds(Number.NaN), 60)
-  assert.equal(normalizePollIntervalSeconds(1), 5)
+  assert.equal(normalizePollIntervalSeconds(undefined), 300)
+  assert.equal(normalizePollIntervalSeconds(null), 300)
+  assert.equal(normalizePollIntervalSeconds(Number.NaN), 300)
+  assert.equal(normalizePollIntervalSeconds(1), 60)
+  assert.equal(normalizePollIntervalSeconds(30), 60)
   assert.equal(normalizePollIntervalSeconds(99999), 3600)
-  assert.equal(normalizePollIntervalSeconds('30'), 30)
-  assert.equal(normalizePollIntervalSeconds(12.6), 13)
-  assert.equal(normalizePollIntervalSeconds(-1), 60)
+  assert.equal(normalizePollIntervalSeconds('120'), 120)
+  assert.equal(normalizePollIntervalSeconds(72.6), 73)
+  assert.equal(normalizePollIntervalSeconds(-1), 300)
 })
 
 test('clamps retryAfterMs to sane poll bounds', () => {

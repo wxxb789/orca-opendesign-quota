@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "opendesign-quota",
   "name": "OpenDesign Quota",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Shows OpenDesign subscription quota windows, wallet balance and reset times in the status bar and a sidebar panel.",
   "author": {
     "name": "wxxb789",
@@ -55,8 +55,8 @@
         "title": "Poll interval (seconds)",
         "description": "How often the worker refreshes quota from the OpenDesign API.",
         "type": "integer",
-        "default": 60,
-        "minimum": 5,
+        "default": 300,
+        "minimum": 60,
         "maximum": 3600
       },
       {
