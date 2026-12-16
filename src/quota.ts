@@ -9,6 +9,7 @@ export const STATUS_BAR_ITEM_ID = 'quota'
 export const STORAGE_SNAPSHOT_KEY = 'lastSnapshot'
 export const WARNING_THRESHOLD_PERCENT = 20
 export const ERROR_THRESHOLD_PERCENT = 5
+export const MAX_STATUS_BAR_TEXT_LENGTH = 64
 export const MAX_TOOLTIP_LENGTH = 256
 
 export type QuotaTone = 'default' | 'warning' | 'error'
@@ -551,9 +552,17 @@ export function formatUtcTime(ms: number | null): string {
   return `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
+const UNSAFE_DISPLAY_CHARS = /(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu
+const LINE_BREAK_CHARS = /[\t\n\v\f\r\u0085\u2028\u2029]+/g
+
+export function normalizeDisplayText(text: string, maxLength: number): string {
+  const cleaned = text.replace(LINE_BREAK_CHARS, ' ').replace(UNSAFE_DISPLAY_CHARS, '').replace(/ {2,}/g, ' ').trim()
+  if (cleaned.length <= maxLength) return cleaned
+  return `${cleaned.slice(0, maxLength - 1)}…`
+}
+
 export function truncateTooltip(text: string): string {
-  if (text.length <= MAX_TOOLTIP_LENGTH) return text
-  return `${text.slice(0, MAX_TOOLTIP_LENGTH - 1)}…`
+  return normalizeDisplayText(text, MAX_TOOLTIP_LENGTH)
 }
 
 export function formatWindowSummary(window: QuotaWindow): string {
@@ -562,20 +571,20 @@ export function formatWindowSummary(window: QuotaWindow): string {
 }
 
 export function formatStatusBarText(snapshot: QuotaSnapshot): string {
-  if (snapshot.sevenDay) return formatPercent(snapshot.sevenDay.usedPercent)
-  if (snapshot.fiveHour) return formatPercent(snapshot.fiveHour.usedPercent)
-  return '--'
+  if (snapshot.sevenDay) return normalizeDisplayText(`OD ${formatPercent(snapshot.sevenDay.usedPercent)}`, MAX_STATUS_BAR_TEXT_LENGTH)
+  if (snapshot.fiveHour) return normalizeDisplayText(`OD ${formatPercent(snapshot.fiveHour.usedPercent)}`, MAX_STATUS_BAR_TEXT_LENGTH)
+  return 'OD --'
 }
 
 export function formatStatusBarTooltip(snapshot: QuotaSnapshot): string {
-  const lines: string[] = []
-  lines.push(snapshot.planTier ? `OpenDesign ${snapshot.planTier} plan quota` : 'OpenDesign quota')
-  if (snapshot.sevenDay) lines.push(`7d: ${formatWindowSummary(snapshot.sevenDay)}`)
-  if (snapshot.fiveHour) lines.push(`5h: ${formatWindowSummary(snapshot.fiveHour)}`)
+  const parts: string[] = []
+  parts.push(snapshot.planTier ? `OpenDesign ${snapshot.planTier} plan` : 'OpenDesign quota')
+  if (snapshot.sevenDay) parts.push(`7d ${formatWindowSummary(snapshot.sevenDay)}`)
+  if (snapshot.fiveHour) parts.push(`5h ${formatWindowSummary(snapshot.fiveHour)}`)
   const expiry = snapshot.wallet.expiresAt !== null ? `, expires ${formatUtcTime(snapshot.wallet.expiresAt)}` : ''
-  lines.push(`Wallet: ${formatUsd(snapshot.wallet.balanceUsd)}${expiry}`)
-  lines.push(`Updated: ${formatUtcTime(snapshot.fetchedAt)}`)
-  return truncateTooltip(lines.join('\n'))
+  parts.push(`Wallet ${formatUsd(snapshot.wallet.balanceUsd)}${expiry}`)
+  parts.push(`Updated ${formatUtcTime(snapshot.fetchedAt)}`)
+  return truncateTooltip(parts.join(' · '))
 }
 
 export function sanitizeText(text: string, secret?: string | null): string {

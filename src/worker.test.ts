@@ -363,11 +363,13 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
 
     let update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'id'), 'quota')
-    assert.equal(fieldOf(update, 'text'), '2%')
+    assert.equal(fieldOf(update, 'text'), 'OD 2%')
     assert.equal(fieldOf(update, 'tone'), 'neutral')
-    assert.match(String(fieldOf(update, 'tooltip')), /7d: 2% used \(98% left/)
-    assert.match(String(fieldOf(update, 'tooltip')), /5h: 10% used \(90% left/)
-    assert.match(String(fieldOf(update, 'tooltip')), /Wallet: \$1\.00/)
+    assert.ok(!/[\r\n]/.test(String(fieldOf(update, 'tooltip'))))
+    assert.ok(String(fieldOf(update, 'tooltip')).length <= 256)
+    assert.match(String(fieldOf(update, 'tooltip')), /7d 2% used \(98% left/)
+    assert.match(String(fieldOf(update, 'tooltip')), /5h 10% used \(90% left/)
+    assert.match(String(fieldOf(update, 'tooltip')), /Wallet \$1\.00/)
     assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
 
     const stored = host.data().storage[STORAGE_SNAPSHOT_KEY]
@@ -379,7 +381,7 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
     const commandResult = await worker.command('refresh')
     assert.equal(commandResult, 'OpenDesign Quota refreshed.')
     update = lastStatusUpdate(host)
-    assert.equal(fieldOf(update, 'text'), '2%')
+    assert.equal(fieldOf(update, 'text'), 'OD 2%')
 
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(host.refusals, [])
@@ -444,7 +446,7 @@ test('surfaces 401 as a sanitized error, keeps cached snapshot and marks status 
 
     const update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'tone'), 'danger')
-    assert.equal(fieldOf(update, 'text'), '50%!')
+    assert.equal(fieldOf(update, 'text'), 'OD 50%!')
     assert.match(String(fieldOf(update, 'tooltip')), /HTTP 401/)
     assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
 
@@ -474,7 +476,7 @@ test('reports missing config without making network calls', async () => {
     assert.equal(state.snapshot, null)
     const update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'tone'), 'danger')
-    assert.equal(fieldOf(update, 'text'), '!')
+    assert.equal(fieldOf(update, 'text'), 'OD !')
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(host.refusals, [])
     await worker.deactivate()
@@ -689,7 +691,7 @@ test('aborts a stale in-flight refresh and reruns when configPath changes', asyn
     assert.ok(broadcastWorkspaces.includes('ws-b'))
     assert.ok(!broadcastWorkspaces.includes('ws-a'))
     const lastUpdate = fake.statusUpdates[fake.statusUpdates.length - 1]
-    assert.equal(fieldOf(lastUpdate, 'text'), '2%')
+    assert.equal(fieldOf(lastUpdate, 'text'), 'OD 2%')
     assert.equal(fieldOf(lastUpdate, 'tone'), 'neutral')
     assert.ok(!fake.logs.join('\n').includes(SECRET))
   } finally {
@@ -765,4 +767,37 @@ test('wraps worker errors into panel-safe error info', () => {
   const unexpected = main.toErrorInfo(new Error(`boom ${SECRET}`))
   assert.equal(unexpected.code, 'unexpected_error')
   assert.ok(!unexpected.message.includes(SECRET))
+})
+
+test('logs sanitized host error details when statusBar.update fails', async () => {
+  const server = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-sb-err', apiUrl: server.url } }
+  })
+  const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 3600 })
+  fake.orca.host.call = (async (method: string) => {
+    if (method === 'statusBar.update') {
+      throw Object.assign(new Error('tooltip: Too big: expected string to have <=256 characters\n\u0007extra'), {
+        code: 'invalid_params'
+      })
+    }
+    return { ok: true }
+  }) as OrcaWorkerApi['host']['call']
+  const broadcast = Promise.withResolvers<unknown>()
+  fake.onPost((post) => {
+    if (post.event === 'quota.changed') broadcast.resolve(post.payload)
+  })
+  const stop = main.startWorker(fake.orca)
+  try {
+    await waitFor(broadcast.promise, 2000, 'refresh did not settle after statusBar.update failure')
+    const sbLog = fake.logs.find((line) => line.includes('status bar update failed'))
+    assert.ok(sbLog)
+    assert.match(sbLog, /invalid_params: tooltip: Too big: expected string to have <=256 characters extra/)
+    assert.ok(!/[\r\n\u0007]/.test(sbLog))
+    assert.ok(!sbLog.includes(SECRET))
+  } finally {
+    stop()
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
 })

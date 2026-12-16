@@ -19,6 +19,7 @@ import {
   formatUtcTime,
   formatWindowSummary,
   isQuotaSnapshot,
+  normalizeDisplayText,
   normalizePollIntervalSeconds,
   parseOpenDesignConfig,
   parsePreflight,
@@ -26,6 +27,7 @@ import {
   pickWorkspaceId,
   sanitizeText,
   toStatusBarTone,
+  truncateTooltip
 } from './quota'
 import type { FetchLike } from './opendesign'
 
@@ -300,21 +302,27 @@ test('formats percentages, credits, USD, timestamps and status bar strings', () 
   assert.equal(formatUtcTime(null), 'unknown')
 
   const snapshot = buildSnapshot(lowPreflight(45000, 80000), WALLET_FIXTURE, { now: Date.parse('2026-12-15T06:38:11.000Z') })
-  assert.equal(formatStatusBarText(snapshot), '53.3%')
-  assert.equal(formatStatusBarText({ ...snapshot, sevenDay: null }), '90%')
-  assert.equal(formatStatusBarText({ ...snapshot, fiveHour: null, sevenDay: null }), '--')
+  assert.equal(formatStatusBarText(snapshot), 'OD 53.3%')
+  assert.equal(formatStatusBarText({ ...snapshot, sevenDay: null }), 'OD 90%')
+  assert.equal(formatStatusBarText({ ...snapshot, fiveHour: null, sevenDay: null }), 'OD --')
   assert.equal(
     formatWindowSummary(snapshot.fiveHour!),
     '90% used (10% left, resets 2026-12-15 09:27 UTC)'
   )
   const tooltip = formatStatusBarTooltip(snapshot)
   assert.ok(tooltip.length <= 256)
-  assert.match(tooltip, /OpenDesign go plan quota/)
-  assert.match(tooltip, /7d: 53\.3% used \(46\.7% left/)
-  assert.match(tooltip, /5h: 90% used \(10% left/)
-  assert.match(tooltip, /Wallet: \$1\.00, expires 2027-01-14 13:27 UTC/)
-  assert.match(tooltip, /Updated: 2026-12-15 06:38 UTC/)
+  assert.ok(!/[\r\n\t\u0000-\u001f\u007f-\u009f]/.test(tooltip))
+  assert.match(tooltip, /OpenDesign go plan/)
+  assert.match(tooltip, /7d 53\.3% used \(46\.7% left/)
+  assert.match(tooltip, /5h 90% used \(10% left/)
+  assert.match(tooltip, /Wallet \$1\.00, expires 2027-01-14 13:27 UTC/)
+  assert.match(tooltip, /Updated 2026-12-15 06:38 UTC/)
   assert.ok(!tooltip.includes(SECRET))
+  assert.equal(normalizeDisplayText('line1\nline2\t\u0007\u202eend', 64), 'line1 line2 end')
+  const longTooltip = truncateTooltip(`${'a'.repeat(300)}\n${'b'.repeat(40)}`)
+  assert.equal(longTooltip.length, 256)
+  assert.ok(longTooltip.endsWith('…'))
+  assert.ok(!longTooltip.includes('\n'))
   assert.equal(sanitizeText(`before ${SECRET} after`, SECRET), 'before [redacted] after')
   assert.equal(sanitizeText('plain', SECRET), 'plain')
   assert.equal(sanitizeText(SECRET, null), SECRET)

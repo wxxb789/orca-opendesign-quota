@@ -1,6 +1,6 @@
 # OpenDesign Quota
 
-Orca plugin that shows OpenDesign weekly quota usage in a compact right-aligned status bar item and full details in a right-sidebar panel.
+Orca plugin that shows OpenDesign weekly quota usage in a compact left-aligned status bar item and full details in a right-sidebar panel.
 
 ## Behavior
 
@@ -11,7 +11,7 @@ Orca plugin that shows OpenDesign weekly quota usage in a compact right-aligned 
 - If `/wallet/balance` fails (network/404/5xx) after preflight succeeds, the snapshot keeps the 5h/7d windows and preflight `balanceUsd`; 401/403 are still reported as errors. 429 `Retry-After` schedules the next poll with a clamped backoff.
 - Changing `configPath` or `apiBaseUrl` while a refresh is in flight aborts the stale request and immediately reruns with the new settings.
 - Pure parsing, formatting and config structure mapping live in `src/quota.ts` and are re-exported by the I/O client `src/opendesign.ts`, so panels and unit tests use them without Node builtins.
-- Status bar text shows compact 7-day weekly quota used percentage (e.g. `12%`, `--` while loading, `!` on error); tone is `neutral`, `warning` below 20% remaining, or `danger` below 5% remaining. Errors show `danger`.
+- Status bar text shows compact 7-day weekly quota used percentage (e.g. `OD 12%`, `OD --` while loading, `OD !` on error); tone is `neutral`, `warning` below 20% remaining, or `danger` below 5% remaining. Errors show `danger`. Tooltip is single-line and bounded to 256 characters.
 - Caches only the non-secret last snapshot in plugin storage under `lastSnapshot`. The `controlKey` is never stored, logged, shown in tooltips or sent to the panel.
 - Panel (`src/panel.tsx`) shows 7-day weekly and 5-hour window usage/remaining progress, used/limit credits, reset times, wallet balance and expiry, last updated time, a prominent Refresh button and an error banner. Reset/updated times use Orca `RelativeTime` with no panel polling.
 

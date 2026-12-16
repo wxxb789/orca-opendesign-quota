@@ -5,6 +5,7 @@ import {
   DEFAULT_API_BASE_URL,
   DEFAULT_CONFIG_PATH,
   DEFAULT_POLL_INTERVAL_SECONDS,
+  MAX_STATUS_BAR_TEXT_LENGTH,
   QuotaError,
   STATUS_BAR_ITEM_ID,
   STORAGE_SNAPSHOT_KEY,
@@ -13,6 +14,7 @@ import {
   formatStatusBarTooltip,
   formatUtcTime,
   isQuotaSnapshot,
+  normalizeDisplayText,
   normalizePollIntervalSeconds,
   toStatusBarTone,
   truncateTooltip,
@@ -149,12 +151,20 @@ function errorCode(error: unknown): string {
   return 'error'
 }
 
+export function formatHostErrorDetail(error: unknown): string {
+  const code = errorCode(error)
+  if (!(error instanceof Error)) return code
+  const detail = normalizeDisplayText(error.message, 200)
+  if (detail.length === 0 || detail === code) return code
+  return `${code}: ${detail}`
+}
+
 function statusBarParams(state: QuotaState) {
   if (state.error) {
     const lastUpdated = state.snapshot ? ` Last updated ${formatUtcTime(state.updatedAt)}.` : ''
     return {
       id: STATUS_BAR_ITEM_ID,
-      text: state.snapshot ? `${formatStatusBarText(state.snapshot)}!` : '!',
+      text: normalizeDisplayText(state.snapshot ? `${formatStatusBarText(state.snapshot)}!` : 'OD !', MAX_STATUS_BAR_TEXT_LENGTH),
       tone: 'danger' as const,
       tooltip: truncateTooltip(`OpenDesign quota error: ${state.error.message}${lastUpdated}`),
       visible: true
@@ -171,7 +181,7 @@ function statusBarParams(state: QuotaState) {
   }
   return {
     id: STATUS_BAR_ITEM_ID,
-    text: '--',
+    text: 'OD --',
     tone: 'neutral' as const,
     tooltip: state.refreshing ? 'Refreshing OpenDesign quota…' : 'OpenDesign quota not loaded yet.',
     visible: true
@@ -257,7 +267,7 @@ export function startWorker(
     try {
       await orca.host.call('statusBar.update', statusBarParams(state))
     } catch (error) {
-      orca.log(`OpenDesign quota status bar update failed (${errorCode(error)}).`)
+      orca.log(`OpenDesign quota status bar update failed (${formatHostErrorDetail(error)}).`)
     }
   }
 
