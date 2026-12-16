@@ -367,9 +367,7 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
     assert.equal(fieldOf(update, 'tone'), 'neutral')
     assert.ok(!/[\r\n]/.test(String(fieldOf(update, 'tooltip'))))
     assert.ok(String(fieldOf(update, 'tooltip')).length <= 256)
-    assert.match(String(fieldOf(update, 'tooltip')), /7d 2% used \(98% left/)
-    assert.match(String(fieldOf(update, 'tooltip')), /5h 10% used \(90% left/)
-    assert.match(String(fieldOf(update, 'tooltip')), /Wallet \$1\.00/)
+    assert.equal(fieldOf(update, 'tooltip'), '7d 2% · 5h 10% · $1.00')
     assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
 
     const stored = host.data().storage[STORAGE_SNAPSHOT_KEY]
@@ -421,6 +419,56 @@ test('openPanel command invokes the panel opener and refreshes quota', async () 
     await server.close()
     await rm(config.dir, { recursive: true, force: true })
   }
+})
+
+test('resolveOrcaCliPath prefers bundled resources/bin CLI next to Electron execPath', () => {
+  const winCli = 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  assert.equal(
+    main.resolveOrcaCliPath({
+      platform: 'win32',
+      execPath: 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      fileExists: (candidate) => candidate.replace(/\\/g, '/').endsWith('/resources/bin/orca.exe')
+    }).replace(/\\/g, '/'),
+    winCli.replace(/\\/g, '/')
+  )
+
+  assert.equal(
+    main.resolveOrcaCliPath({
+      platform: 'win32',
+      execPath: 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      fileExists: () => false
+    }),
+    'orca.exe'
+  )
+
+  assert.equal(
+    main.resolveOrcaCliPath({
+      platform: 'darwin',
+      execPath: '/Applications/Orca.app/Contents/MacOS/Orca',
+      fileExists: (candidate) => candidate.replace(/\\/g, '/').endsWith('/Resources/bin/orca')
+    }).replace(/\\/g, '/'),
+    '/Applications/Orca.app/Contents/Resources/bin/orca'
+  )
+
+  assert.equal(
+    main.resolveOrcaCliPath({
+      platform: 'linux',
+      execPath: '/opt/orca/orca',
+      fileExists: () => false
+    }),
+    'orca'
+  )
+})
+
+test('childEnvWithoutRunAsNode strips ELECTRON_RUN_AS_NODE while preserving other vars', () => {
+  const sanitized = main.childEnvWithoutRunAsNode({
+    PATH: '/usr/bin',
+    ELECTRON_RUN_AS_NODE: '1',
+    ORCA_USER_DATA_PATH: '/tmp/orca'
+  })
+  assert.equal('ELECTRON_RUN_AS_NODE' in sanitized, false)
+  assert.equal(sanitized.PATH, '/usr/bin')
+  assert.equal(sanitized.ORCA_USER_DATA_PATH, '/tmp/orca')
 })
 
 test('surfaces 401 as a sanitized error, keeps cached snapshot and marks status bar danger', async () => {

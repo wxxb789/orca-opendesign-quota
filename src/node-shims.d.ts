@@ -5,12 +5,17 @@ declare module 'node:fs/promises' {
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
 }
 
+declare module 'node:fs' {
+  export function existsSync(path: string): boolean
+}
+
 declare module 'node:os' {
   export function homedir(): string
   export function tmpdir(): string
 }
 
 declare module 'node:path' {
+  export function dirname(path: string): string
   export function join(...parts: string[]): string
 }
 
@@ -45,6 +50,12 @@ declare module 'node:child_process' {
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { stdio?: 'ignore'; windowsHide?: boolean }
+    options?: { stdio?: 'ignore'; windowsHide?: boolean; env?: Record<string, string | undefined> }
   ): ChildProcess
+}
+
+declare const process: {
+  readonly platform: string
+  readonly execPath: string
+  readonly env: Record<string, string | undefined>
 }

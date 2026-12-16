@@ -578,12 +578,9 @@ export function formatStatusBarText(snapshot: QuotaSnapshot): string {
 
 export function formatStatusBarTooltip(snapshot: QuotaSnapshot): string {
   const parts: string[] = []
-  parts.push(snapshot.planTier ? `OpenDesign ${snapshot.planTier} plan` : 'OpenDesign quota')
-  if (snapshot.sevenDay) parts.push(`7d ${formatWindowSummary(snapshot.sevenDay)}`)
-  if (snapshot.fiveHour) parts.push(`5h ${formatWindowSummary(snapshot.fiveHour)}`)
-  const expiry = snapshot.wallet.expiresAt !== null ? `, expires ${formatUtcTime(snapshot.wallet.expiresAt)}` : ''
-  parts.push(`Wallet ${formatUsd(snapshot.wallet.balanceUsd)}${expiry}`)
-  parts.push(`Updated ${formatUtcTime(snapshot.fetchedAt)}`)
+  if (snapshot.sevenDay) parts.push(`7d ${formatPercent(snapshot.sevenDay.usedPercent)}`)
+  if (snapshot.fiveHour) parts.push(`5h ${formatPercent(snapshot.fiveHour.usedPercent)}`)
+  parts.push(formatUsd(snapshot.wallet.balanceUsd))
   return truncateTooltip(parts.join(' · '))
 }
 

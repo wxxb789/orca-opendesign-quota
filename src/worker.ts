@@ -1,5 +1,7 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fetchQuotaSnapshot } from './opendesign'
 import {
   DEFAULT_API_BASE_URL,
@@ -27,12 +29,45 @@ export const PANEL_ID = 'opendesign-quota'
 
 export type PanelOpener = () => Promise<boolean>
 
-function openPanelByKey(pluginKey: string): Promise<boolean> {
+export interface ResolveOrcaCliOptions {
+  platform?: string
+  execPath?: string
+  fileExists?: (path: string) => boolean
+}
+
+export function resolveOrcaCliPath(options: ResolveOrcaCliOptions = {}): string {
+  const platform = options.platform ?? process.platform
+  const execPath = options.execPath ?? process.execPath
+  const fileExists = options.fileExists ?? existsSync
+  if (execPath) {
+    const execDir = dirname(execPath)
+    const candidates =
+      platform === 'win32'
+        ? [join(execDir, 'resources', 'bin', 'orca.exe')]
+        : [
+            join(execDir, 'resources', 'bin', 'orca'),
+            join(execDir, '..', 'Resources', 'bin', 'orca')
+          ]
+    for (const candidate of candidates) {
+      if (fileExists(candidate)) return candidate
+    }
+  }
+  return platform === 'win32' ? 'orca.exe' : 'orca'
+}
+
+export function childEnvWithoutRunAsNode(env: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  const next: Record<string, string | undefined> = { ...env }
+  delete next.ELECTRON_RUN_AS_NODE
+  return next
+}
+
+function openPanelByKey(pluginKey: string, cliPath: string): Promise<boolean> {
   const { promise, resolve } = Promise.withResolvers<boolean>()
   try {
-    const child = spawn('orca', ['plugin', 'open', pluginKey, '--panel', PANEL_ID], {
+    const child = spawn(cliPath, ['plugin', 'open', pluginKey, '--panel', PANEL_ID], {
       stdio: 'ignore',
-      windowsHide: true
+      windowsHide: true,
+      env: childEnvWithoutRunAsNode()
     })
     let settled = false
     const finish = (ok: boolean): void => {
@@ -58,8 +93,9 @@ function openPanelByKey(pluginKey: string): Promise<boolean> {
 }
 
 const defaultPanelOpener: PanelOpener = async () => {
+  const cliPath = resolveOrcaCliPath()
   for (const pluginKey of DEFAULT_PLUGIN_KEYS) {
-    if (await openPanelByKey(pluginKey)) return true
+    if (await openPanelByKey(pluginKey, cliPath)) return true
   }
   return false
 }
