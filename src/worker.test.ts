@@ -198,6 +198,7 @@ interface FakeWorkerHandle {
   emitSettingChange(key: string): void
   onPost(listener: (post: FakeWorkerPost) => void): () => void
   request(name: 'quota.get' | 'quota.refresh'): Promise<QuotaState>
+  runCommand(commandId: string): Promise<unknown>
 }
 
 function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorkerHandle {
@@ -209,9 +210,19 @@ function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorke
   const posts: FakeWorkerPost[] = []
   const statusUpdates: unknown[] = []
   const logs: string[] = []
+  const commandHandlers = new Map<string, (args: unknown, context: { signal: AbortSignal }) => unknown>()
   const orca = {
     api: { major: 1, minor: 10 },
-    commands: { register: () => ({ dispose() {} }) },
+    commands: {
+      register(commandId: string, handler: (args: unknown, context: { signal: AbortSignal }) => unknown) {
+        commandHandlers.set(commandId, handler)
+        return {
+          dispose() {
+            commandHandlers.delete(commandId)
+          }
+        }
+      }
+    },
     events: { on: () => ({ dispose() {} }) },
     hooks: { on: () => ({ dispose() {} }) },
     host: {
@@ -297,6 +308,11 @@ function createFakeWorker(initialSettings: Record<string, JsonValue>): FakeWorke
       })
       const state: QuotaState = result as QuotaState
       return state
+    },
+    async runCommand(commandId: string) {
+      const handler = commandHandlers.get(commandId)
+      if (!handler) throw new QuotaError('unknown_method', `No command handler: ${commandId}`)
+      return handler(undefined, { signal: new AbortController().signal })
     }
   }
 }
@@ -347,8 +363,10 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
 
     let update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'id'), 'quota')
-    assert.equal(fieldOf(update, 'text'), 'OpenDesign 5h 90% · 7d 98%')
+    assert.equal(fieldOf(update, 'text'), '2%')
     assert.equal(fieldOf(update, 'tone'), 'neutral')
+    assert.match(String(fieldOf(update, 'tooltip')), /7d: 2% used \(98% left/)
+    assert.match(String(fieldOf(update, 'tooltip')), /5h: 10% used \(90% left/)
     assert.match(String(fieldOf(update, 'tooltip')), /Wallet: \$1\.00/)
     assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
 
@@ -361,14 +379,42 @@ test('refreshes from loopback API, updates status bar, caches non-secret snapsho
     const commandResult = await worker.command('refresh')
     assert.equal(commandResult, 'OpenDesign Quota refreshed.')
     update = lastStatusUpdate(host)
-    assert.equal(fieldOf(update, 'text'), 'OpenDesign 5h 90% · 7d 98%')
-
-    const openPanelResult = await worker.command('openPanel')
-    assert.match(String(openPanelResult), /OpenDesign Quota refreshed/)
+    assert.equal(fieldOf(update, 'text'), '2%')
 
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(host.refusals, [])
     await worker.deactivate()
+  } finally {
+    await server.close()
+    await rm(config.dir, { recursive: true, force: true })
+  }
+})
+
+test('openPanel command invokes the panel opener and refreshes quota', async () => {
+  const server = await startServer(healthyHandler)
+  const config = await withTempConfig({
+    profiles: { prod: { controlKey: SECRET, workspaceId: 'ws-open', apiUrl: server.url } }
+  })
+  try {
+    let openCalls = 0
+    let openerResult = true
+    const fake = createFakeWorker({ configPath: config.path, pollIntervalSeconds: 3600 })
+    const stop = main.startWorker(fake.orca, undefined, async () => {
+      openCalls += 1
+      return openerResult
+    })
+    try {
+      const openedMessage = await fake.runCommand('openPanel')
+      assert.equal(openCalls, 1)
+      assert.equal(openedMessage, 'OpenDesign Quota panel opened and refreshed.')
+
+      openerResult = false
+      const fallbackMessage = await fake.runCommand('openPanel')
+      assert.equal(openCalls, 2)
+      assert.match(String(fallbackMessage), /OpenDesign Quota refreshed\. Open the OpenDesign Quota panel/)
+    } finally {
+      stop()
+    }
   } finally {
     await server.close()
     await rm(config.dir, { recursive: true, force: true })
@@ -398,7 +444,7 @@ test('surfaces 401 as a sanitized error, keeps cached snapshot and marks status 
 
     const update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'tone'), 'danger')
-    assert.match(String(fieldOf(update, 'text')), /OpenDesign 5h 50% · 7d 50% !/)
+    assert.equal(fieldOf(update, 'text'), '50%!')
     assert.match(String(fieldOf(update, 'tooltip')), /HTTP 401/)
     assert.ok(!String(fieldOf(update, 'tooltip')).includes(SECRET))
 
@@ -428,7 +474,7 @@ test('reports missing config without making network calls', async () => {
     assert.equal(state.snapshot, null)
     const update = lastStatusUpdate(host)
     assert.equal(fieldOf(update, 'tone'), 'danger')
-    assert.equal(fieldOf(update, 'text'), 'OpenDesign error')
+    assert.equal(fieldOf(update, 'text'), '!')
     assert.deepEqual(worker.refusals, [])
     assert.deepEqual(host.refusals, [])
     await worker.deactivate()
@@ -643,7 +689,7 @@ test('aborts a stale in-flight refresh and reruns when configPath changes', asyn
     assert.ok(broadcastWorkspaces.includes('ws-b'))
     assert.ok(!broadcastWorkspaces.includes('ws-a'))
     const lastUpdate = fake.statusUpdates[fake.statusUpdates.length - 1]
-    assert.equal(fieldOf(lastUpdate, 'text'), 'OpenDesign 5h 90% · 7d 98%')
+    assert.equal(fieldOf(lastUpdate, 'text'), '2%')
     assert.equal(fieldOf(lastUpdate, 'tone'), 'neutral')
     assert.ok(!fake.logs.join('\n').includes(SECRET))
   } finally {

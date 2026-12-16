@@ -1,4 +1,5 @@
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { spawn } from 'node:child_process'
 import { fetchQuotaSnapshot } from './opendesign'
 import {
   DEFAULT_API_BASE_URL,
@@ -14,9 +15,52 @@ import {
   isQuotaSnapshot,
   normalizePollIntervalSeconds,
   toStatusBarTone,
+  truncateTooltip,
   type QuotaErrorInfo,
   type QuotaState
 } from './quota'
+
+export const DEFAULT_PLUGIN_KEYS = ['wxxb789.opendesign-quota', 'local.opendesign-quota'] as const
+export const PANEL_ID = 'opendesign-quota'
+
+export type PanelOpener = () => Promise<boolean>
+
+function openPanelByKey(pluginKey: string): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>()
+  try {
+    const child = spawn('orca', ['plugin', 'open', pluginKey, '--panel', PANEL_ID], {
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      resolve(ok)
+    }
+    const timeout = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+      finish(false)
+    }, 4000)
+    const timer = timeout as unknown as { unref?: () => void }
+    if (typeof timer.unref === 'function') timer.unref()
+    child.once('error', () => finish(false))
+    child.once('close', (code) => finish(code === 0))
+  } catch {
+    resolve(false)
+  }
+  return promise
+}
+
+const defaultPanelOpener: PanelOpener = async () => {
+  for (const pluginKey of DEFAULT_PLUGIN_KEYS) {
+    if (await openPanelByKey(pluginKey)) return true
+  }
+  return false
+}
 
 export interface PollTimer {
   set(callback: () => void, ms: number): unknown
@@ -110,9 +154,9 @@ function statusBarParams(state: QuotaState) {
     const lastUpdated = state.snapshot ? ` Last updated ${formatUtcTime(state.updatedAt)}.` : ''
     return {
       id: STATUS_BAR_ITEM_ID,
-      text: state.snapshot ? `${formatStatusBarText(state.snapshot)} !` : 'OpenDesign error',
+      text: state.snapshot ? `${formatStatusBarText(state.snapshot)}!` : '!',
       tone: 'danger' as const,
-      tooltip: `OpenDesign quota error: ${state.error.message}${lastUpdated}`,
+      tooltip: truncateTooltip(`OpenDesign quota error: ${state.error.message}${lastUpdated}`),
       visible: true
     }
   }
@@ -127,7 +171,7 @@ function statusBarParams(state: QuotaState) {
   }
   return {
     id: STATUS_BAR_ITEM_ID,
-    text: 'OpenDesign …',
+    text: '--',
     tone: 'neutral' as const,
     tooltip: state.refreshing ? 'Refreshing OpenDesign quota…' : 'OpenDesign quota not loaded yet.',
     visible: true
@@ -147,7 +191,11 @@ interface ActiveRefresh {
   promise: Promise<QuotaState>
 }
 
-export function startWorker(orca: OrcaWorkerApi, timer: PollTimer = defaultPollTimer): () => void {
+export function startWorker(
+  orca: OrcaWorkerApi,
+  timer: PollTimer = defaultPollTimer,
+  openPanel: PanelOpener = defaultPanelOpener
+): () => void {
   let state: QuotaState = {
     snapshot: null,
     error: null,
@@ -358,9 +406,11 @@ export function startWorker(orca: OrcaWorkerApi, timer: PollTimer = defaultPollT
   )
   disposables.push(
     orca.commands.register('openPanel', async () => {
+      const openedPromise = openPanel().catch(() => false)
       await ready
-      const next = await refresh({ broadcast: true })
+      const [opened, next] = await Promise.all([openedPromise, refresh({ broadcast: true })])
       if (next.error) return `OpenDesign Quota: ${next.error.message}`
+      if (opened) return 'OpenDesign Quota panel opened and refreshed.'
       return 'OpenDesign Quota refreshed. Open the OpenDesign Quota panel from the right sidebar.'
     })
   )

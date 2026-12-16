@@ -1,6 +1,6 @@
 # OpenDesign Quota
 
-Orca plugin that shows OpenDesign subscription quota and wallet balance in a left-aligned status bar item and a right-sidebar panel.
+Orca plugin that shows OpenDesign weekly quota usage in a compact right-aligned status bar item and full details in a right-sidebar panel.
 
 ## Behavior
 
@@ -11,9 +11,9 @@ Orca plugin that shows OpenDesign subscription quota and wallet balance in a lef
 - If `/wallet/balance` fails (network/404/5xx) after preflight succeeds, the snapshot keeps the 5h/7d windows and preflight `balanceUsd`; 401/403 are still reported as errors. 429 `Retry-After` schedules the next poll with a clamped backoff.
 - Changing `configPath` or `apiBaseUrl` while a refresh is in flight aborts the stale request and immediately reruns with the new settings.
 - Pure parsing, formatting and config structure mapping live in `src/quota.ts` and are re-exported by the I/O client `src/opendesign.ts`, so panels and unit tests use them without Node builtins.
-- Status bar text summarizes 5-hour and 7-day remaining percentages; tone is `neutral`, `warning` below 20% remaining, or `danger` below 5% remaining. Errors show `danger`.
+- Status bar text shows compact 7-day weekly quota used percentage (e.g. `12%`, `--` while loading, `!` on error); tone is `neutral`, `warning` below 20% remaining, or `danger` below 5% remaining. Errors show `danger`.
 - Caches only the non-secret last snapshot in plugin storage under `lastSnapshot`. The `controlKey` is never stored, logged, shown in tooltips or sent to the panel.
-- Panel (`src/panel.tsx`) shows 5-hour and 7-day remaining progress, used/limit credits, reset times, wallet balance and expiry, last updated time, refresh button and an error banner. Reset/updated times use Orca `RelativeTime` with no panel polling.
+- Panel (`src/panel.tsx`) shows 7-day weekly and 5-hour window usage/remaining progress, used/limit credits, reset times, wallet balance and expiry, last updated time, a prominent Refresh button and an error banner. Reset/updated times use Orca `RelativeTime` with no panel polling.
 
 ## Settings
 
@@ -27,8 +27,8 @@ Missing config, missing key, network/timeouts, HTTP 401/402/403/404/429/5xx and 
 
 ## Commands
 
-- `refresh` — refresh quota immediately (also triggered by pressing the status bar item).
-- `openPanel` — refresh quota and return a hint to open the OpenDesign Quota panel from the right sidebar (Orca's worker API has no host method to open a sidebar panel directly).
+- `refresh` — refresh quota immediately.
+- `openPanel` — open the OpenDesign Quota right-sidebar detail panel (via `orca plugin open`) and refresh quota immediately (triggered by pressing the status bar item; Orca's plugin API does not provide a native status-bar popover).
 
 ## Development
 

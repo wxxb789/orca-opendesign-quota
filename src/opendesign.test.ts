@@ -77,7 +77,7 @@ const WALLET_FIXTURE = {
   updatedAt: '2026-12-14T13:28:34.176Z',
   billingScopeVersion: 2,
   workspaceId: 'ws-default',
-  workspaceMemberId: 'zo3ubu4gluxoykmjo6mtkjqc'
+  workspaceMemberId: 'member-1'
 }
 
 function lowPreflight(usedFive: number, usedSeven: number) {
@@ -160,7 +160,7 @@ test('missing or invalid config rejects with a coded error', () => {
 test('expands home paths cross-platform', () => {
   assert.equal(expandHomePath('~/.amr/config.json', '/home/me'), '/home/me/.amr/config.json')
   assert.equal(expandHomePath('', '/home/me'), '/home/me/.amr/config.json')
-  assert.equal(expandHomePath('~/.amr/config.json', 'C:\\Users\\lhan'), 'C:\\Users\\lhan\\.amr\\config.json')
+  assert.equal(expandHomePath('~/.amr/config.json', 'C:\\Users\\example'), 'C:\\Users\\example\\.amr\\config.json')
   assert.equal(expandHomePath('C:\\custom\\config.json', '/home/me'), 'C:\\custom\\config.json')
 })
 
@@ -300,15 +300,18 @@ test('formats percentages, credits, USD, timestamps and status bar strings', () 
   assert.equal(formatUtcTime(null), 'unknown')
 
   const snapshot = buildSnapshot(lowPreflight(45000, 80000), WALLET_FIXTURE, { now: Date.parse('2026-12-15T06:38:11.000Z') })
-  assert.equal(formatStatusBarText(snapshot), 'OpenDesign 5h 10% · 7d 46.7%')
+  assert.equal(formatStatusBarText(snapshot), '53.3%')
+  assert.equal(formatStatusBarText({ ...snapshot, sevenDay: null }), '90%')
+  assert.equal(formatStatusBarText({ ...snapshot, fiveHour: null, sevenDay: null }), '--')
   assert.equal(
     formatWindowSummary(snapshot.fiveHour!),
-    '10% remaining (45,000 / 50,000 credits used, resets 2026-12-15 09:27 UTC)'
+    '90% used (10% left, resets 2026-12-15 09:27 UTC)'
   )
   const tooltip = formatStatusBarTooltip(snapshot)
+  assert.ok(tooltip.length <= 256)
   assert.match(tooltip, /OpenDesign go plan quota/)
-  assert.match(tooltip, /5h: 10% remaining/)
-  assert.match(tooltip, /7d: 46\.7% remaining/)
+  assert.match(tooltip, /7d: 53\.3% used \(46\.7% left/)
+  assert.match(tooltip, /5h: 90% used \(10% left/)
   assert.match(tooltip, /Wallet: \$1\.00, expires 2027-01-14 13:27 UTC/)
   assert.match(tooltip, /Updated: 2026-12-15 06:38 UTC/)
   assert.ok(!tooltip.includes(SECRET))

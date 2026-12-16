@@ -35,3 +35,16 @@ declare module 'node:http' {
   }
   export function createServer(handler: (request: IncomingMessage, response: ServerResponse) => void): Server
 }
+
+declare module 'node:child_process' {
+  export interface ChildProcess {
+    kill(): boolean
+    once(event: 'error', listener: (error: Error) => void): ChildProcess
+    once(event: 'close', listener: (code: number | null) => void): ChildProcess
+  }
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options?: { stdio?: 'ignore'; windowsHide?: boolean }
+  ): ChildProcess
+}

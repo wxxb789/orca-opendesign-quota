@@ -99,12 +99,14 @@ function WindowCard({ quotaWindow }: { quotaWindow: QuotaWindow }) {
   const status = windowStatus(quotaWindow.remainingPercent)
   return (
     <Card title={formatWindowName(quotaWindow.key)}>
-      <Stack gap="sm">
+      <Stack gap="xs">
         <Row justify="between" align="center">
-          <Text weight="semibold">{formatPercent(quotaWindow.remainingPercent)} remaining</Text>
+          <Text weight="semibold">
+            {`${formatPercent(quotaWindow.usedPercent)} used · ${formatPercent(quotaWindow.remainingPercent)} remaining`}
+          </Text>
           <Badge tone={tone}>{status}</Badge>
         </Row>
-        <Progress label={`${formatWindowName(quotaWindow.key)} remaining quota`} value={quotaWindow.remainingPercent} />
+        <Progress label={`${formatWindowName(quotaWindow.key)} quota used`} value={quotaWindow.usedPercent} />
         <Row justify="between" wrap gap="xs">
           <Text muted size="sm">
             {`${formatCredits(quotaWindow.usedCredits)} / ${formatCredits(quotaWindow.limitCredits)} credits used`}
@@ -127,13 +129,13 @@ export default function Panel() {
   const snapshot = state.snapshot
   const updatedAt = state.updatedAt ?? snapshot?.fetchedAt ?? null
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <Row justify="between" align="center" gap="sm">
         <Heading level={2}>OpenDesign Quota</Heading>
         <Button
           icon="refresh"
           size="sm"
-          variant="outline"
+          variant="solid"
           tooltip="Refresh OpenDesign quota now"
           disabled={state.refreshing}
           onPress={refreshNow}
@@ -169,15 +171,17 @@ export default function Panel() {
           <Row gap="xs" align="center" wrap>
             {snapshot.planTier ? <Badge tone="accent">{`${snapshot.planTier} plan`}</Badge> : null}
             <Badge tone={displayTone(snapshot.tone)}>
-              {snapshot.minRemainingPercent === null
-                ? 'Quota windows unavailable'
-                : `${formatPercent(snapshot.minRemainingPercent)} minimum remaining`}
+              {snapshot.sevenDay
+                ? `${formatPercent(snapshot.sevenDay.usedPercent)} weekly used`
+                : snapshot.minRemainingPercent === null
+                  ? 'Quota windows unavailable'
+                  : `${formatPercent(snapshot.minRemainingPercent)} minimum remaining`}
             </Badge>
             {snapshot.funding ? <Badge tone="neutral">{snapshot.funding}</Badge> : null}
           </Row>
 
-          {snapshot.fiveHour ? <WindowCard quotaWindow={snapshot.fiveHour} /> : null}
           {snapshot.sevenDay ? <WindowCard quotaWindow={snapshot.sevenDay} /> : null}
+          {snapshot.fiveHour ? <WindowCard quotaWindow={snapshot.fiveHour} /> : null}
           {!snapshot.fiveHour && !snapshot.sevenDay ? (
             <Text muted size="sm">No quota windows reported for this workspace.</Text>
           ) : null}

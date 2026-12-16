@@ -2,8 +2,14 @@
   "manifestVersion": 2,
   "id": "opendesign-quota",
   "name": "OpenDesign Quota",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shows OpenDesign subscription quota windows, wallet balance and reset times in the status bar and a sidebar panel.",
+  "author": {
+    "name": "wxxb789",
+    "url": "https://github.com/wxxb789"
+  },
+  "repository": "https://github.com/wxxb789/orca-opendesign-quota",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -14,12 +20,12 @@
     "statusBarItems": [
       {
         "id": "quota",
-        "text": "OpenDesign",
+        "text": "--",
         "icon": "gauge",
         "tone": "neutral",
         "tooltip": "OpenDesign quota",
-        "alignment": "left",
-        "command": "refresh"
+        "alignment": "right",
+        "command": "openPanel"
       }
     ],
     "panels": [
@@ -39,7 +45,7 @@
       },
       {
         "id": "openPanel",
-        "title": "OpenDesign Quota: Refresh and Locate Panel",
+        "title": "OpenDesign Quota: Open Details Panel",
         "when": "global"
       }
     ],
